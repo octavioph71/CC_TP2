@@ -1,7 +1,9 @@
 """Broker: TCP para controlo; UDP para receber e encaminhar publicações.
 
-A gestão do estado (sessões, tópicos, filtros) está em sessions.py.
-Esta é a versão funcional da Fase 1; ACK/retransmissões ficam para a Fase 2.
+Threads: aceitar (TCP), uma por cliente (TCP), dados (UDP) e relógio (retransmissões e expulsão).
+O estado (sessões, tópicos, filtros) está em sessions.py; as entregas aos subscritores passam por
+um ReliableSender por subscritor (common/reliable.py), por isso um subscritor lento ou parado
+só atrasa a sua própria fila.
 """
 
 import socket
@@ -9,10 +11,12 @@ import sys
 import threading
 
 from broker.sessions import SessionStore
+from common.reliable import ReliableSender
 from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
 HELLO_TIMEOUT = 5.0
+TICK = 0.05             #de quanto em quanto tempo o relógio vê retransmissões e expulsões
 
 
 class Violation(Exception):
@@ -36,8 +40,8 @@ class Broker:
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind((self.cfg.bind, self.cfg.data_port))
         self.udp.settimeout(0.1)
-        threading.Thread(target=self._accept_loop, daemon=True).start()
-        threading.Thread(target=self._data_loop, daemon=True).start()
+        for loop in (self._accept_loop, self._data_loop, self._timer_loop):
+            threading.Thread(target=loop, daemon=True).start()
         self.log(f"à escuta em {self.cfg.bind} (TCP {self.cfg.control_port}, UDP {self.cfg.data_port})")
 
     def shutdown(self):
@@ -80,6 +84,8 @@ class Broker:
             self._send_bye(conn, sc.BYE_ERROR)
         finally:
             self.state.remove(session)
+            if session and session.sender:
+                session.sender.close()
             conn.close()
 
     def _handshake(self, conn, ip):
@@ -94,6 +100,8 @@ class Broker:
         if session is None:
             sc.send_msg(conn, sc.HelloAck(sc.ST_ID_IN_USE, 0, 0))
             return None
+        if session.role == sc.ROLE_SUBSCRIBER:
+            session.sender = ReliableSender(self.udp, session.udp_addr)
         sc.send_msg(conn, sc.HelloAck(sc.ST_OK, self.cfg.data_port, session.sid))
         conn.settimeout(None)
         self.log(f"sessão {session.sid}: {hello.node_id} ({ip}:{hello.udp_port})")
@@ -128,26 +136,65 @@ class Broker:
                 continue
             if isinstance(msg, ec.Publish):
                 self._on_publish(msg, addr[0])
+            elif isinstance(msg, ec.Ack):
+                self._on_ack(msg, addr[0])
 
     def _on_publish(self, msg, ip):
         with self.state.lock:
             pub = self.state.publisher(msg, ip)
             if pub is None:
-                return
-            expected = pub.tracker.next
-            if not pub.tracker.receive(msg.seq):
-                self.log(f"{pub.node_id}: SEQ {msg.seq} repetido/fora da janela: descartado")
-                return
-            if msg.seq != expected:
-                self.log(f"{pub.node_id}: esperava SEQ {expected}, chegou {msg.seq}")
+                return                                  # quem é este? descarta
+            expected, holes = pub.tracker.next, pub.tracker.holes
+            is_new = pub.tracker.receive(msg.seq)
+            hole_opened = pub.tracker.holes > holes
+            ack = None
+            if pub.tracker.has(msg.seq):                # novo ou repetido: confirma (o ACK anterior pode ter-se perdido)
+                ack = ec.encode(ec.Ack(pub.sid, msg.seq, pub.tracker.next))
             topic, flow_qos = pub.topics[msg.topic_id]
-            destinations = self.state.destinations(msg, topic, flow_qos)
+            targets = self.state.interested(topic, flow_qos) if is_new else []
 
-        for address, packet in destinations:
+        if ack:
             try:
-                self.udp.sendto(packet, address)
+                self.udp.sendto(ack, pub.udp_addr)
             except OSError:
                 pass
+        if not is_new:
+            return                                      
+        if hole_opened:
+            self.log(f"{pub.node_id}: buraco: esperava SEQ {expected}, chegou {msg.seq}")
+        for sub, qos in targets:
+            self._deliver(sub, qos, msg, topic)
+
+    @staticmethod
+    def _deliver(sub, qos, msg, topic):
+        sub.sender.send(lambda seq: ec.encode(ec.Deliver(sub.sid, seq, msg.msg_id, topic, qos, msg.payload)))
+
+    def _on_ack(self, msg, ip):
+        with self.state.lock:
+            sub = self.state.subscriber(msg, ip)
+        if sub is not None:
+            sub.sender.on_ack(msg.seq, msg.next)
+
+    def _timer_loop(self):
+        """Retransmite o que expirou e expulsa quem passou evict_after sem confirmar nada."""
+        while not self.stop.wait(TICK):
+            with self.state.lock:
+                subs = [s for s in self.state.sessions.values() if s.sender is not None]
+            for sub in subs:
+                sub.sender.tick()
+                if sub.sender.stalled_for() >= self.cfg.evict_after:
+                    self._evict(sub)
+
+    def _evict(self, sub):
+        self.log(f"{sub.node_id}: {self.cfg.evict_after:g} s sem confirmar nada: expulso")
+        self.state.remove(sub)                         
+        sub.sender.close()                              # descarta a fila
+        self._send_bye(sub.sock, sc.BYE_EVICTED)
+        try:
+            sub.sock.shutdown(socket.SHUT_RDWR)        
+        except OSError:
+            pass
+
 
 def run(node_id, cfg, stop):
     broker = Broker(cfg, node_id, stop)

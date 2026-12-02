@@ -13,6 +13,7 @@ class SeqTracker:
     def __init__(self):
         self.next = 0
         self.ahead = set()
+        self.holes = 0                                   
 
     def receive(self, seq):
         """True se `seq` é novo e está dentro da janela; False se é repetido ou está fora dela."""
@@ -20,6 +21,8 @@ class SeqTracker:
         if gap >= WINDOW or seq in self.ahead:
             return False                                
         if gap > 0:
+            if not self.ahead:
+                self.holes += 1                          
             self.ahead.add(seq)                        
             return True
         self.next = (self.next + 1) % MOD                
@@ -27,3 +30,6 @@ class SeqTracker:
             self.ahead.discard(self.next)
             self.next = (self.next + 1) % MOD
         return True
+    def has(self, seq):
+        """True se este SEQ já foi recebido: está guardado à frente de `next` ou ficou para trás."""
+        return seq in self.ahead or 0 < (self.next - seq) % MOD < MOD // 2

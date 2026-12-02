@@ -1,0 +1,97 @@
+"""
+Emissor fiável sobre UDP: janela deslizante 
+
+Usado nos dois sítios onde se envia com fiabilidade: publicador -> broker e broker -> cada
+subscritor. Cada SEQ enviado fica "pendente" até chegar o ACK; se não chegar a tempo, retransmite-se
+só esse SEQ (não os que vieram a seguir).
+
+A janela conta-se a partir do SEQ mais antigo por confirmar (`base`), e não pelo número de pendentes
+Com window=1 isto é um stop-and-wait.
+"""
+
+import threading
+import time
+from collections import deque
+
+MOD = 1 << 16
+SEND_WINDOW = 16        
+RTO = 0.2               # segundos até à 1.ª retransmissão; dobra a cada tentativa
+RTO_MAX = 0.4           # teto
+
+
+class ReliableSender:
+    def __init__(self, sock, addr, window=SEND_WINDOW):
+        self.sock, self.addr, self.window = sock, addr, window
+        self.lock = threading.Lock()
+        self.next_seq = 0               
+        self.base = 0                   
+        self.queue = deque()            #(seq, bytes) à espera de lugar na janela
+        self.pending = {}               #seq -> [bytes, instante da próxima retransmissão, tentativas]
+        self.progress = time.monotonic()
+        self.closed = False
+        self.transmissions = 0          #inclui retransmissões
+        self.retransmissions = 0
+
+    def send(self, build):
+        with self.lock:
+            if self.closed:
+                return
+            if not self.pending and not self.queue:
+                self.progress = time.monotonic()       
+            seq = self.next_seq
+            self.next_seq = (seq + 1) % MOD
+            self.queue.append((seq, build(seq)))
+            self._fill()
+
+    def on_ack(self, seq, nxt):
+        with self.lock:
+            done = [s for s in self.pending if s == seq or 0 < (nxt - s) % MOD < MOD // 2]
+            for s in done:
+                del self.pending[s]
+            if done:
+                self.progress = time.monotonic()
+            limit = self.queue[0][0] if self.queue else self.next_seq
+            while self.base != limit and self.base not in self.pending:
+                self.base = (self.base + 1) % MOD       
+            self._fill()
+
+    def tick(self, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            for entry in self.pending.values():
+                if now >= entry[1]:
+                    entry[2] += 1
+                    entry[1] = now + min(RTO * 2 ** entry[2], RTO_MAX)
+                    self.retransmissions += 1
+                    self._transmit(entry[0])
+
+    def idle(self):
+        with self.lock:
+            return not self.pending and not self.queue
+
+    def stalled_for(self):
+        with self.lock:
+            if not self.pending and not self.queue:
+                return 0.0
+            return time.monotonic() - self.progress
+
+    def close(self):
+        """Descarta o que estava em fila e pendente (subscritor expulso)."""
+        with self.lock:
+            self.closed = True
+            self.queue.clear()
+            self.pending.clear()
+
+    def _fill(self):
+        """Envia da fila enquanto o SEQ couber na janela. Requer o lock."""
+        while self.queue and (self.queue[0][0] - self.base) % MOD < self.window:
+            seq, packet = self.queue.popleft()
+            self.pending[seq] = [packet, time.monotonic() + RTO, 0]
+            self._transmit(packet)
+
+    def _transmit(self, packet):
+        self.transmissions += 1
+        try:
+            self.sock.sendto(packet, self.addr)
+        except OSError:
+            pass                       

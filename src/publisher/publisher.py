@@ -1,19 +1,23 @@
+"""
+Publicador: abre a sessão TCP, regista os fluxos, espera start_after e publica por UDP à cadência
+pedida, escrevendo uma linha no registo por publicação. As publicações vão por um ReliableSender
+(ACK e retransmissão); no fim, continua a retransmitir até tudo ser confirmado ou acabar o `drain`.
+"""
+
 import random
 import socket
 import sys
+import threading
 import time
 
 from common.client import SessionError, open_session
 from common.log import EventLog
+from common.reliable import ReliableSender
 from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
-LINGER = 0.5    
+TICK = 0.05
 
-"""
-Publicador, fase 1: abre a sessão TCP, regista os fluxos, espera start_after e publica por UDP
-à cadência pedida, escrevendo uma linha no registo por publicação.
-"""
 
 def register(sock, flows):
     """Um REGISTER por fluxo. Devolve [TOPIC_ID], na ordem dos fluxos."""
@@ -30,6 +34,22 @@ def register(sock, flows):
     return ids
 
 
+def ack_loop(usock, sender, session, broker_ip, done):
+    """Recebe os ACK do broker e, a cada TICK, deixa o emissor retransmitir o que expirou."""
+    usock.settimeout(TICK)
+    while not done.is_set():
+        try:
+            data, addr = usock.recvfrom(ec.RECV_BUFSIZE)
+            msg = ec.decode(data)
+            if isinstance(msg, ec.Ack) and msg.session == session and addr[0] == broker_ip:
+                sender.on_ack(msg.seq, msg.next)
+        except (socket.timeout, ec.DecodeError):
+            pass
+        except OSError:
+            return
+        sender.tick()
+
+
 def run(node_id, cfg, stop):
     usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     usock.bind(("0.0.0.0", 0))
@@ -41,26 +61,38 @@ def run(node_id, cfg, stop):
         print(f"[{node_id}] {e}", file=sys.stderr)
         return 1
 
-    data_addr = (cfg.broker_control.host, ack.data_port)       
+    broker_ip = cfg.broker_control.host
+    data_addr = (broker_ip, ack.data_port)                     
     print(f"[{node_id}] sessão {ack.session}; dados em {data_addr[0]}:{data_addr[1]}", flush=True)
 
+    sender = ReliableSender(usock, data_addr)
+    done = threading.Event()
+    helper = threading.Thread(target=ack_loop, args=(usock, sender, ack.session, broker_ip, done), daemon=True)
+    helper.start()
+
+    # Todas as publicações, ordenadas pelo instante devido 
     start = time.monotonic() + cfg.start_after
     events = sorted((start + n / f.rate, i, n + 1) for i, f in enumerate(cfg.publish) for n in range(f.count))
 
     log = EventLog(cfg.log, node_id)
     rng = random.Random(node_id)
-    seq = 0
+    published = 0
     try:
         for due, i, msg_id in events:
             if stop.wait(max(0.0, due - time.monotonic())):
                 break
             f = cfg.publish[i]
             payload = f"{rng.uniform(10, 40):.1f}".encode()
-            usock.sendto(ec.encode(ec.Publish(ack.session, seq, msg_id, topic_ids[i], f.qos, payload)), data_addr)
-            seq = (seq + 1) % 0x10000
+            sender.send(lambda seq: ec.encode(ec.Publish(ack.session, seq, msg_id, topic_ids[i], f.qos, payload)))
             log.write(f.topic, msg_id)
-        stop.wait(LINGER)
+            published += 1
+
+        deadline = time.monotonic() + cfg.drain            
+        while not sender.idle() and time.monotonic() < deadline and not stop.wait(TICK):
+            pass
     finally:
+        done.set()
+        helper.join(timeout=1)
         try:
             sc.send_msg(sock, sc.Bye(sc.BYE_NORMAL))
         except OSError:
@@ -68,5 +100,6 @@ def run(node_id, cfg, stop):
         sock.close()
         usock.close()
         log.close()
-    print(f"[{node_id}] fim ({seq} publicações)", flush=True)
+    print(f"[{node_id}] fim ({published} publicações, {sender.retransmissions} retransmissões, "
+          f"{'tudo confirmado' if sender.idle() else 'com pendentes'})", flush=True)
     return 0

@@ -9,7 +9,8 @@ from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
 """
-abre a sessão TCP, subscreve os filtros do arranque, recebe DELIVER por UDP e escreve uma linha no registo por publicação entregue.
+Subscritor: abre a sessão TCP, subscreve os filtros do arranque, recebe DELIVER por UDP, confirma cada
+um com um ACK e escreve uma linha no registo por publicação entregue.
 """
 
 def subscribe(sock, subs):
@@ -39,6 +40,7 @@ def run(node_id, cfg, stop):
         return 1
 
     broker_ip = cfg.broker_control.host
+    data_addr = (broker_ip, ack.data_port)
     print(f"[{node_id}] sessão {ack.session}; dados em {broker_ip}:{ack.data_port}", flush=True)
 
     log = EventLog(cfg.log, node_id)
@@ -60,14 +62,16 @@ def run(node_id, cfg, stop):
             if not isinstance(msg, ec.Deliver) or msg.session != ack.session:
                 continue                                   
 
-            expected = tracker.next
-            if not tracker.receive(msg.seq):
-                print(f"[{node_id}] SEQ {msg.seq} repetido ou fora da janela: descartado", flush=True)
-                continue
-            if msg.seq != expected:
-                print(f"[{node_id}] esperava SEQ {expected}, chegou {msg.seq} (perda ou fora de ordem)", flush=True)
-            log.write(msg.topic, msg.msg_id)
-            received += 1
+            expected, holes = tracker.next, tracker.holes
+            is_new = tracker.receive(msg.seq)
+            if not tracker.has(msg.seq):
+                continue                                   
+            usock.sendto(ec.encode(ec.Ack(ack.session, msg.seq, tracker.next)), data_addr)
+            if tracker.holes > holes:
+                print(f"[{node_id}] buraco: esperava SEQ {expected}, chegou {msg.seq}", flush=True)
+            if msg.qos == 1 or is_new:                      
+                log.write(msg.topic, msg.msg_id)
+                received += 1
     finally:
         try:
             sc.send_msg(sock, sc.Bye(sc.BYE_NORMAL))

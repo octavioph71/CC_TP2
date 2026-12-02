@@ -1,6 +1,6 @@
 """
 EventCast — plano de dados, sobre UDP (doc/protocolos.md, secção 3).
-A estrutura ACK foi reposta para a Fase 2, mas ainda não é utilizada pelos processos.
+O ACK (fase 2) confirma cada datagrama de dados; quem o usa é common/reliable.py.
 
 Primeiro byte, comum aos datagramas:
 

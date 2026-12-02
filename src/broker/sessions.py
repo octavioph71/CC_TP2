@@ -8,7 +8,6 @@ import threading
 
 from common.seq import SeqTracker
 from common.topics import SubscriptionTable, is_valid_filter, is_valid_topic
-from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
 
@@ -20,9 +19,9 @@ class Session:
         self.ip = ip
         self.udp_addr = (ip, hello.udp_port)
         self.sock = sock
-        self.topics = {}          # topic_id -> (nome, qos)
-        self.tracker = SeqTracker()
-        self.next_seq = 0       # sequência para entregas UDP a este subscritor
+        self.topics = {}          #topic_id -> (nome, qos)
+        self.tracker = SeqTracker()   #publicador: SEQ esperado no troço pub -> broker
+        self.sender = None            
 
 
 class SessionStore:
@@ -96,18 +95,18 @@ class SessionStore:
             return s
         return None
 
-    def destinations(self, msg, topic, flow_qos):
-        """Prepara cada entrega, UMA por subscritor, sem fazer sendto.
+    def subscriber(self, msg, ip):
+        """Requer lock adquirido pelo chamador."""
+        s = self.sessions.get(msg.session)
+        if s and s.role == sc.ROLE_SUBSCRIBER and s.ip == ip:
+            return s
+        return None
 
-        Requer lock adquirido pelo chamador.
-        """
+    def interested(self, topic, flow_qos):
+        """[(sessão, qos da entrega)], UMA por subscritor. Requer lock adquirido pelo chamador."""
         result = []
         for sid, sub_qos in self.table.match(topic).items():
             sub = self.sessions.get(sid)
-            if sub is None:
-                continue
-            deliver = ec.Deliver(sid, sub.next_seq, msg.msg_id, topic,
-                                 min(sub_qos, flow_qos), msg.payload)
-            sub.next_seq = (sub.next_seq + 1) % 65536
-            result.append((sub.udp_addr, ec.encode(deliver)))
+            if sub is not None and sub.sender is not None:
+                result.append((sub, min(sub_qos, flow_qos)))
         return result

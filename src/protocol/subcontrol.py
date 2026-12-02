@@ -10,7 +10,7 @@ lê-se o cabeçalho (3 B) e depois exatamente LENGTH bytes (recv_exact).
     REGISTER_ACK  broker -> pub       STATUS 1 B · TOPIC_ID 2 B
     SUBSCRIBE     sub -> broker       QOS 1 B · FILTER str8
     SUB_ACK       broker -> sub       STATUS 1 B
-    BYE           qualquer sentido    REASON 1 B
+    BYE           qualquer sentido    REASON 1 B  (0 normal · 1 expulso por evict_after · 2 erro de protocolo)
 
 str8 = 1 byte com o comprimento + o texto em UTF-8. Os números de 2 B são big-endian.
 Os tipos 0x07 e 0x08 ficam para o UNSUBSCRIBE (fase 4).
@@ -27,7 +27,7 @@ ROLE_PUBLISHER, ROLE_SUBSCRIBER = 1, 2
 
 ST_OK, ST_ID_IN_USE, ST_MALFORMED, ST_BAD_TOPIC, ST_TOPIC_TAKEN = 0, 2, 3, 4, 5
 
-BYE_NORMAL, BYE_ERROR = 0, 2
+BYE_NORMAL, BYE_EVICTED, BYE_ERROR = 0, 1, 2
 
 
 class ProtocolError(Exception):
