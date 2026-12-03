@@ -34,14 +34,14 @@ def register(sock, flows):
     return ids
 
 
-def ack_loop(usock, sender, session, broker_ip, done):
+def ack_loop(usock, sender, session, data_addr, done):
     """Recebe os ACK do broker e, a cada TICK, deixa o emissor retransmitir o que expirou."""
     usock.settimeout(TICK)
     while not done.is_set():
         try:
             data, addr = usock.recvfrom(ec.RECV_BUFSIZE)
             msg = ec.decode(data)
-            if isinstance(msg, ec.Ack) and msg.session == session and addr[0] == broker_ip:
+            if isinstance(msg, ec.Ack) and msg.session == session and addr == data_addr:
                 sender.on_ack(msg.seq, msg.next)
         except (socket.timeout, ec.DecodeError):
             pass
@@ -67,20 +67,23 @@ def run(node_id, cfg, stop):
 
     sender = ReliableSender(usock, data_addr)
     done = threading.Event()
-    helper = threading.Thread(target=ack_loop, args=(usock, sender, ack.session, broker_ip, done), daemon=True)
+    helper = threading.Thread(target=ack_loop, args=(usock, sender, ack.session, data_addr, done), daemon=True)
     helper.start()
 
     # Todas as publicações, ordenadas pelo instante devido 
     start = time.monotonic() + cfg.start_after
-    events = sorted((start + n / f.rate, i, n + 1) for i, f in enumerate(cfg.publish) for n in range(f.count))
+    events = sorted((start + n / f.rate, i)
+                    for i, f in enumerate(cfg.publish) for n in range(f.count))
 
     log = EventLog(cfg.log, node_id)
     rng = random.Random(node_id)
     published = 0
     try:
-        for due, i, msg_id in events:
+        for due, i in events:
             if stop.wait(max(0.0, due - time.monotonic())):
                 break
+            # MSG_ID identifica uma publicação, mesmo com vários fluxos do mesmo tópico.
+            msg_id = published + 1
             f = cfg.publish[i]
             payload = f"{rng.uniform(10, 40):.1f}".encode()
             sender.send(lambda seq: ec.encode(ec.Publish(ack.session, seq, msg_id, topic_ids[i], f.qos, payload)))

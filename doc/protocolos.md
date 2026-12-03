@@ -1,9 +1,10 @@
-# Especificação dos protocolos - fases 1 e 2
+# Especificação dos protocolos - fases 1, 2 e parte da fase 3
 
 SubControl (TCP, controlo) e EventCast (UDP, dados). Todos os campos são inteiros sem sinal em
 *network byte order* (big-endian), construídos e lidos byte a byte com `struct`. A fase 1 é a sessão e a
-entrega; a fase 2 acrescenta a fiabilidade sobre o UDP (secção 5). As fases 3 e 4 acrescentam mensagens
-a estas; os bits e tipos reservados estão indicados.
+entrega; a fase 2 acrescenta a fiabilidade sobre o UDP (secção 5). A fase 3 distingue a identidade
+da publicação da sequência de transmissão. A fase 4 ainda não está implementada; os bits e tipos
+reservados estão indicados.
 
 ## 1. SubControl — sobre TCP
 O TCP é uma stream de bytes, por isso cada mensagem leva um cabeçalho de 3 bytes e é lida em dois
@@ -31,8 +32,9 @@ publicador (o 1 fica livre). Reservados: `0x07`/`0x08` (UNSUBSCRIBE, fase 4), `0
 
 **Quem fala com o broker.** O `HELLO` traz o `--id` e a porta UDP do cliente. O broker responde com
 um `SESSION` de 2 B único, e é esse número que o cliente põe em cada datagrama UDP: um datagrama
-sem `SESSION` conhecido, ou vindo de um IP diferente do da sessão, é descartado. O `HELLO_ACK` traz
-também a `DATA_PORT` (os clientes só conhecem a porta de controlo).
+sem `SESSION` conhecido, ou vindo de um endereço UDP (IP e porta) diferente do negociado, é descartado. O `HELLO_ACK` traz
+também a `DATA_PORT` (os clientes só conhecem a porta de controlo). Os clientes validam tanto o IP
+como a porta de dados do broker. Esta verificação não constitui autenticação criptográfica.
 
 **Troca de abertura.** O cliente só envia UDP depois do `HELLO_ACK`:
 
@@ -50,7 +52,10 @@ pode ainda não ter arrancado) e desiste se o `HELLO` não tiver resposta em 5 s
 abre o TCP e não envia `HELLO` em 5 s; tipo desconhecido, corpo com tamanho errado, `UTF-8`
 inválido ou um pedido que o papel não pode fazer → `BYE(2)` e fecha-se a ligação; EOF a meio de
 uma mensagem → sessão terminada; `HELLO` com papel desconhecido, porta 0 ou id vazio → `BYE(2)`;
-id repetido → `HELLO_ACK(2)`.
+id repetido → `HELLO_ACK(2)`. Após as subscrições iniciais, o subscritor usa `select` para
+monitorizar TCP e UDP. Um `BYE` (mesmo fragmentado) ou EOF no TCP termina a sessão; se ambos
+os sockets estiverem prontos, o controlo tem prioridade. Um cabeçalho TCP parcial é acumulado
+sem bloquear o processo indefinidamente.
 
 ## 2. EventCast — sobre UDP
 
@@ -72,8 +77,8 @@ Primeiro byte comum (o tipo e a garantia partilham um byte, para poupar bytes):
 | 1.º byte | 1 | `TYPE=1`, `Q2` |
 | `SESSION` | 2 | sessão do publicador (identifica quem fala) |
 | `SEQ` | 2 | nº de sequência deste troço; começa em 0 e dá a volta (módulo 2¹⁶) |
-| `MSG_ID` | 4 | identifica a publicação de ponta a ponta; 1 a `count` por fluxo |
-| `TOPIC_ID` | 2 | tópico, o recebido no `REGISTER_ACK` (evita repetir 25 B de tópico em cada datagrama) |
+| `MSG_ID` | 4 | identifica a publicação de ponta a ponta; contador único por execução do publicador, começando em 1 |
+| `TOPIC_ID` | 2 | par (tópico, QoS), recebido no `REGISTER_ACK` (evita repetir o tópico em cada datagrama) |
 | conteúdo | resto | opaco; o tamanho é o do datagrama menos 11 B (sem campo `LENGTH`) |
 
 **DELIVER** (broker → subscritor), cabeçalho de **10 B** + tópico:
@@ -100,12 +105,15 @@ Primeiro byte comum (o tipo e a garantia partilham um byte, para poupar bytes):
 O `ACK` leva sempre o `SESSION` do **cliente** (publicador ou subscritor), porque é o número que os dois lados já conhecem: o broker responde ao publicador com o `SESSION` deste, e o subscritor confirma com o seu. `SEQ` confirma essa transmissão em concreto (seletivo) e `NEXT` confirma tudo o que ficou antes (acumulativo), por isso um ACK perdido é recuperado pelo seguinte.
 
 `SEQ` (âmbito de um troço) e `MSG_ID` (âmbito de ponta a ponta) são campos diferentes: o primeiro
-serve para detetar perdas e ordem, o segundo para identificar a publicação.
+serve para detetar perdas e ordem, o segundo para identificar a publicação. O contador de `MSG_ID`
+não reinicia a cada fluxo: publicações de fluxos repetidos do mesmo tópico não colidem.
+O `REGISTER` reutiliza o `TOPIC_ID` quando tanto o nome como o QoS coincidem, mas atribui outro ID
+quando o QoS difere. O tópico continua a pertencer a um único publicador.
 
 **Validação.** Um datagrama é descartado em silêncio se: estiver vazio ou tiver `TYPE`
 desconhecido; for mais curto do que o cabeçalho do seu tipo; no DELIVER, o `TOP_LEN` passar o fim
-do datagrama; o `SESSION` não existir ou o IP de origem não for o da sessão (broker) / o `SESSION` não for o
-do subscritor; o `TOPIC_ID` não for do publicador.
+do datagrama; a sessão ou o endereço UDP de origem (IP e porta) não corresponder ao negociado;
+o `TOPIC_ID` não pertencer ao publicador ou o QoS do PUBLISH diferir do registo.
 
 ## 3. Controlo do número de sequência
 
@@ -116,7 +124,7 @@ O recetor de cada troço (o broker para cada publicador, cada subscritor para o 
 |---|---|
 | `s == next` | aceita; avança `next` (e continua enquanto o seguinte já estiver guardado) |
 | `s` até 31 posições à frente de `next`, ainda não visto | aceita (**buraco ou fora de ordem**); guarda `s`, `next` não avança |
-| qualquer outro: já visto, já passado, ou a 32 ou mais à frente | descartado |
+| qualquer outro: já visto, já passado, ou a 32 ou mais à frente | não é uma sequência nova; os repetidos ainda podem ser confirmados/entregues conforme a secção 5 |
 
 A distância é `(s − next) mod 2¹⁶`, por isso `65535 → 0` não é uma perda. O recetor regista cada
 buraco que se abre (`buraco: esperava SEQ X, chegou Y`), confirma o que recebeu (secção 5) e entrega pela
@@ -130,8 +138,8 @@ para trás), que serve para decidir se se confirma um datagrama repetido.
 | Processo | Estado |
 |---|---|
 | Broker | `SessionStore` (`broker/sessions.py`): `sessions` (SESSION → papel, id, IP, porta UDP, socket TCP) · `topic_owner` (um publicador por tópico) · por publicador: `TOPIC_ID → (tópico, qos)` e o `next` esperado · `SubscriptionTable` (filtro → {sessão → qos}) · por subscritor: um `ReliableSender` (fila, pendentes, `base`, instante do último progresso) |
-| Publicador | `SESSION`, endereço de dados do broker, `TOPIC_ID` de cada fluxo, um `ReliableSender` para o broker |
-| Subscritor | `SESSION`, `SeqTracker` (`next`, à frente, buracos) |
+| Publicador | `SESSION`, endereço de dados do broker, `TOPIC_ID` de cada fluxo, contador único de `MSG_ID`, um `ReliableSender` para o broker |
+| Subscritor | `SESSION`, `SeqTracker` (`next`, à frente, buracos), conjunto de pares `(tópico, MSG_ID)` já registados em G2 e buffer de controlo TCP |
 
 **Tabela de subscrições.** Um tópico `r/s/m` só pode ser correspondido por 3 filtros (`r/s/m`,
 `r/s/*`, `r/*`), por isso encontrar os interessados são 3 consultas a um dicionário. Uma sessão
@@ -155,21 +163,28 @@ com um `ACK` próprio.
   o `SeqTracker` aceita até 31 posições à frente de `next`), e que ambas ficam muito abaixo de metade do
   espaço de números (32 768), onde novo e antigo deixam de se distinguir. Com a janela a 1 isto é um
   stop-and-wait.
-- **ACK.** `ACK(SEQ, NEXT)` confirma o `SEQ` e tudo o que ficou antes de `NEXT`.
+- **ACK.** `ACK(SEQ, NEXT)` confirma o `SEQ` e cumulativamente as sequências anteriores a `NEXT`.
+  O emissor valida o ACK usando a janela efetivamente enviada: `SEQ` tem de pertencer a essa
+  janela e `NEXT` não pode avançar além do primeiro SEQ ainda não enviado. As distâncias são
+  modulares, incluindo a passagem por 65535. Um `NEXT` atrasado não faz a janela recuar e só se
+  aproveita a confirmação seletiva; ACKs de sequências já retiradas da janela são ignorados.
 - **Recetor** (o broker para cada publicador, o subscritor para o broker), ao chegar um datagrama:
-  1. atualiza o `SeqTracker`;
-  2. se o `SEQ` já foi recebido (novo, ou repetido por um ACK perdido), responde `ACK(SESSION, SEQ, next)`;
-     se está longe de mais (32 ou mais à frente), não responde;
-  3. decide se o entrega (abaixo).
+  1. valida a origem e a sessão e atualiza o `SeqTracker`;
+  2. se a sequência foi aceite ou já tinha sido recebida, trata a entrega conforme as regras abaixo;
+  3. confirma por `ACK(SESSION, SEQ, next)` depois de aceitar as entregas nas filas (broker) ou de
+     registar e fazer flush da entrega quando aplicável (subscritor). Um duplicado G2 continua a ser
+     confirmado. Uma sequência nova fora da janela não é confirmada.
 
 **Entrega e duplicados.**
 
 - No **broker**, uma retransmissão de um `PUBLISH` já encaminhado é confirmada mas **não** é encaminhada
-  outra vez.
-- No **subscritor**, a decisão de registar depende da garantia da entrega, e é uma linha de código
-  (`if msg.qos == 1 or is_new`): em **G1** regista todas as cópias que chegam, por isso um `DELIVER`
-  retransmitido porque o ACK se perdeu fica registado duas vezes; em **G2** só regista as novas. Nesta
-  fase a deteção em G2 usa o `SEQ`; a identificação por `MSG_ID` entra na fase 3.
+  outra vez. O ACK do primeiro envio só segue após a publicação ser aceite nas filas dos interessados,
+  sem esperar pelos seus ACKs (fiabilidade independente por troço).
+- No **subscritor**, em **G1** regista todas as cópias aceites, incluindo retransmissões, sem consultar
+  o conjunto G2. Em **G2**, regista apenas se `(tópico, MSG_ID)` ainda não estiver nesse conjunto;
+  acrescenta o par após o registo. Assim, sequências diferentes da mesma publicação não originam duas
+  linhas. O `SeqTracker` continua a controlar a janela e as confirmações, não a identidade da publicação.
+  O conjunto é mantido em memória durante a execução; não se pretende recuperar falhas de processo.
 
 ### 5.2 Temporizadores
 
@@ -255,10 +270,11 @@ retransmitido, e o 2 (já confirmado) não volta a seguir.
 
 ## 7. Testes e resultados (localhost, perdas simuladas)
 
-Não há `tc`/`netem` na máquina de desenvolvimento, por isso as perdas são simuladas com um módulo de
-teste (`test/loss/sitecustomize.py`, entra por `PYTHONPATH`): cada datagrama UDP enviado por um processo
-perde-se com a probabilidade indicada, em **todos** os datagramas (`PUBLISH`, `DELIVER`, `ACK` e
-retransmissões). O código do sistema não sabe que existe. Falta repetir os testes na topologia do CORE.
+Os resultados históricos abaixo foram documentados na versão anterior com `test/loss/sitecustomize.py`,
+que não acompanhava o ZIP. A nova bateria `test/regression.py` usa `test/loss/launch.py` para ativar
+explicitamente perdas em todos os envios UDP e contabilizar os descartes; o código de produção não é
+alterado para simular perdas. Consultar `ALTERACOES.md` para os resultados novos. Falta repetir os
+testes na topologia do CORE.
 
 | Teste | Condições | O que se observou |
 |---|---|---|
@@ -273,5 +289,6 @@ baixar o teto do RTO (5.2).
 
 ## 8. Fica para as fases seguintes
 
-Fase 3: eliminação de duplicados em G2 por `MSG_ID` (hoje usa o `SEQ`), fan-out testado com vários
-subscritores. Fase 4: `UNSUBSCRIBE`, ações `at` e brokers vizinhos.
+A identidade G2 por `(tópico, MSG_ID)` já está implementada e o fan-out foi exercitado localmente.
+Falta consolidar a validação na topologia CORE. Fase 4: `UNSUBSCRIBE`, ações `at` e brokers vizinhos.
+Outras limitações e correções fora dos pontos 1–8 constam de `ALTERACOES.md`.

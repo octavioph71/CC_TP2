@@ -65,8 +65,8 @@ sess = store.create(hello, "127.0.0.1", obj)
 check("cria sessão, não duplica ID", sess is not None and store.create(hello, "127.0.0.1", obj) is None)
 check("regista tópico e reutiliza o mesmo ID", store.register(sess, sc.Register(1, "north/station7/temperature")).topic_id == 1
       and store.register(sess, sc.Register(1, "north/station7/temperature")).topic_id == 1)
-check("identifica publicador UDP pela sessão/IP/tópico", store.publisher(ec.Publish(sess.sid, 0, 1, 1, 1, b""), "127.0.0.1") is sess
-      and store.publisher(ec.Publish(sess.sid, 0, 1, 1, 1, b""), "127.0.0.2") is None)
+check("identifica publicador UDP pela sessão/IP/porta/tópico", store.publisher(ec.Publish(sess.sid, 0, 1, 1, 1, b""), ("127.0.0.1", 42001)) is sess
+      and store.publisher(ec.Publish(sess.sid, 0, 1, 1, 1, b""), ("127.0.0.2", 42001)) is None)
 store.remove(sess)
 check("remove sessão e liberta identificação", store.create(hello, "127.0.0.1", obj) is not None)
 

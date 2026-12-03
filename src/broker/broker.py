@@ -135,13 +135,13 @@ class Broker:
             except ec.DecodeError:
                 continue
             if isinstance(msg, ec.Publish):
-                self._on_publish(msg, addr[0])
+                self._on_publish(msg, addr)
             elif isinstance(msg, ec.Ack):
-                self._on_ack(msg, addr[0])
+                self._on_ack(msg, addr)
 
-    def _on_publish(self, msg, ip):
+    def _on_publish(self, msg, addr):
         with self.state.lock:
-            pub = self.state.publisher(msg, ip)
+            pub = self.state.publisher(msg, addr)
             if pub is None:
                 return                                  # quem é este? descarta
             expected, holes = pub.tracker.next, pub.tracker.holes
@@ -153,25 +153,27 @@ class Broker:
             topic, flow_qos = pub.topics[msg.topic_id]
             targets = self.state.interested(topic, flow_qos) if is_new else []
 
-        if ack:
+        if is_new:
+            if hole_opened:
+                self.log(f"{pub.node_id}: buraco: esperava SEQ {expected}, chegou {msg.seq}")
+            for sub, qos in targets:
+                self._deliver(sub, qos, msg, topic)
+
+        # A thread UDP só confirma depois de aceitar as entregas nas filas.
+        # Não espera pelos ACK dos subscritores: a fiabilidade é por troço.
+        if ack is not None:
             try:
                 self.udp.sendto(ack, pub.udp_addr)
             except OSError:
                 pass
-        if not is_new:
-            return                                      
-        if hole_opened:
-            self.log(f"{pub.node_id}: buraco: esperava SEQ {expected}, chegou {msg.seq}")
-        for sub, qos in targets:
-            self._deliver(sub, qos, msg, topic)
 
     @staticmethod
     def _deliver(sub, qos, msg, topic):
         sub.sender.send(lambda seq: ec.encode(ec.Deliver(sub.sid, seq, msg.msg_id, topic, qos, msg.payload)))
 
-    def _on_ack(self, msg, ip):
+    def _on_ack(self, msg, addr):
         with self.state.lock:
-            sub = self.state.subscriber(msg, ip)
+            sub = self.state.subscriber(msg, addr)
         if sub is not None:
             sub.sender.on_ack(msg.seq, msg.next)
 

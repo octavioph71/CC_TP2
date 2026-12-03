@@ -68,9 +68,10 @@ class SessionStore:
         with self.lock:
             if msg.topic in self.topic_owner and self.topic_owner[msg.topic] != session.sid:
                 return sc.RegisterAck(sc.ST_TOPIC_TAKEN, 0)
-            for tid, (name, _) in session.topics.items():
-                if name == msg.topic:
-                    session.topics[tid] = (name, msg.qos)
+            # Um TOPIC_ID identifica o par (tópico, QoS), não só o nome.
+            # Fluxos iguais podem reutilizá-lo; garantias diferentes não se substituem.
+            for tid, registered in session.topics.items():
+                if registered == (msg.topic, msg.qos):
                     return sc.RegisterAck(sc.ST_OK, tid)
             tid = len(session.topics) + 1
             if tid > 65535:
@@ -88,17 +89,18 @@ class SessionStore:
             self.table.add(session.sid, msg.filter, msg.qos)
         return sc.SubAck(sc.ST_OK)
 
-    def publisher(self, msg, ip):
-        """Requer lock adquirido pelo chamador."""
+    def publisher(self, msg, addr):
+        """Valida sessão, endereço UDP e fluxo. Requer lock do chamador."""
         s = self.sessions.get(msg.session)
-        if s and s.role == sc.ROLE_PUBLISHER and s.ip == ip and msg.topic_id in s.topics:
-            return s
-        return None
+        if s is None or s.role != sc.ROLE_PUBLISHER or s.udp_addr != addr:
+            return None
+        flow = s.topics.get(msg.topic_id)
+        return s if flow is not None and flow[1] == msg.qos else None
 
-    def subscriber(self, msg, ip):
-        """Requer lock adquirido pelo chamador."""
+    def subscriber(self, msg, addr):
+        """Valida sessão e endereço UDP. Requer lock do chamador."""
         s = self.sessions.get(msg.session)
-        if s and s.role == sc.ROLE_SUBSCRIBER and s.ip == ip:
+        if s and s.role == sc.ROLE_SUBSCRIBER and s.udp_addr == addr:
             return s
         return None
 

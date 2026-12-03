@@ -44,15 +44,33 @@ class ReliableSender:
             self._fill()
 
     def on_ack(self, seq, nxt):
+        """Aceita ACKs da janela já enviada; ignora cumulativos antigos.
+
+        A primeira sequência em fila (ou next_seq) é o limite exclusivo do que
+        já foi enviado. Um ACK não pode confirmar dados ainda por transmitir.
+        """
         with self.lock:
-            done = [s for s in self.pending if s == seq or 0 < (nxt - s) % MOD < MOD // 2]
+            if self.closed or not self.pending:
+                return
+            limit = self.queue[0][0] if self.queue else self.next_seq
+            sent_span = (limit - self.base) % MOD
+            seq_offset = (seq - self.base) % MOD
+            next_offset = (nxt - self.base) % MOD
+            if seq_offset >= sent_span or seq == nxt:
+                return
+            # NEXT pode ter ficado atrás da base num ACK atrasado. Nesse caso
+            # só se aproveita a confirmação seletiva, nunca a acumulativa.
+            if sent_span < next_offset <= MOD // 2:
+                return
+            cumulative = next_offset if next_offset <= sent_span else 0
+            done = [s for s in self.pending
+                    if s == seq or (s - self.base) % MOD < cumulative]
             for s in done:
                 del self.pending[s]
             if done:
                 self.progress = time.monotonic()
-            limit = self.queue[0][0] if self.queue else self.next_seq
             while self.base != limit and self.base not in self.pending:
-                self.base = (self.base + 1) % MOD       
+                self.base = (self.base + 1) % MOD
             self._fill()
 
     def tick(self, now=None):
