@@ -13,9 +13,13 @@ lê-se o cabeçalho (3 B) e depois exatamente LENGTH bytes (recv_exact).
     SUB_ACK       broker -> sub       STATUS 1 B
     UNSUBSCRIBE   sub -> broker       FILTER str8
     UNSUB_ACK     broker -> sub       STATUS 1 B
+    INTEREST_UPDATE broker <-> broker  ACTIVE u8 · FILTER str8
+    INTEREST_STATE  broker <-> broker  COMPLETE u8
+    ROUTE_BARRIER   broker <-> broker  TOKEN u32
+    ROUTE_ACK       broker <-> broker  TOKEN u32
     BYE           qualquer sentido    REASON 1 B  (0 normal · 1 expulso por evict_after · 2 erro de protocolo)
 
-str8 = 1 byte com o comprimento + o texto em UTF-8. Os números de 2 B são big-endian.
+str8 = 1 byte com o comprimento + o texto em UTF-8. Os números multibyte são big-endian.
 Os tipos 0x07 e 0x08 identificam UNSUBSCRIBE e UNSUB_ACK.
 """
 
@@ -28,6 +32,8 @@ HEADER_SIZE = 3
 
 T_HELLO, T_HELLO_ACK, T_REGISTER, T_REGISTER_ACK = 1, 2, 3, 4
 T_SUBSCRIBE, T_SUB_ACK, T_UNSUBSCRIBE, T_UNSUB_ACK, T_BYE = 5, 6, 7, 8, 9
+
+T_INTEREST_UPDATE, T_INTEREST_STATE, T_ROUTE_BARRIER, T_ROUTE_ACK = 0x10, 0x11, 0x12, 0x13
 
 ROLE_PUBLISHER, ROLE_SUBSCRIBER, ROLE_BROKER = 1, 2, 3
 
@@ -97,7 +103,30 @@ class Bye:
     reason: int
 
 
-Message = Union[Hello, HelloAck, Register, RegisterAck, Subscribe, SubAck, Unsubscribe, UnsubAck, Bye]
+@dataclass(frozen=True)
+class InterestUpdate:
+    active: bool
+    filter: str
+
+
+@dataclass(frozen=True)
+class InterestState:
+    complete: bool
+
+
+@dataclass(frozen=True)
+class RouteBarrier:
+    token: int
+
+
+@dataclass(frozen=True)
+class RouteAck:
+    token: int
+
+
+Message = Union[Hello, HelloAck, Register, RegisterAck, Subscribe, SubAck,
+                Unsubscribe, UnsubAck, Bye, InterestUpdate, InterestState,
+                RouteBarrier, RouteAck]
 
 def _u16(n):
     """Número -> 2 bytes (big-endian)."""
@@ -162,6 +191,15 @@ def encode(msg):
     elif isinstance(msg, UnsubAck):
         msg_type = T_UNSUB_ACK
         body = bytes([msg.status])
+    elif isinstance(msg, InterestUpdate):
+        msg_type = T_INTEREST_UPDATE
+        body = bytes([int(msg.active)]) + _str8(msg.filter)
+    elif isinstance(msg, InterestState):
+        msg_type = T_INTEREST_STATE
+        body = bytes([int(msg.complete)])
+    elif isinstance(msg, (RouteBarrier, RouteAck)):
+        msg_type = T_ROUTE_BARRIER if isinstance(msg, RouteBarrier) else T_ROUTE_ACK
+        body = msg.token.to_bytes(4, "big")
     elif isinstance(msg, Bye):
         msg_type = T_BYE
         body = bytes([msg.reason])
@@ -199,6 +237,22 @@ def decode(msg_type, body):
     if msg_type == T_UNSUB_ACK:
         _expect_len(body, 1)
         return UnsubAck(body[0])
+    if msg_type == T_INTEREST_UPDATE:
+        flt = _str8_at(body, 1)
+        if body[0] not in (0, 1):
+            raise ProtocolError("ACTIVE inválido")
+        return InterestUpdate(bool(body[0]), flt)
+    if msg_type == T_INTEREST_STATE:
+        _expect_len(body, 1)
+        if body[0] not in (0, 1):
+            raise ProtocolError("COMPLETE inválido")
+        return InterestState(bool(body[0]))
+    if msg_type in (T_ROUTE_BARRIER, T_ROUTE_ACK):
+        _expect_len(body, 4)
+        token = int.from_bytes(body, "big")
+        if not token:
+            raise ProtocolError("TOKEN inválido")
+        return RouteBarrier(token) if msg_type == T_ROUTE_BARRIER else RouteAck(token)
     if msg_type == T_BYE:
         _expect_len(body, 1)
         return Bye(reason=body[0])

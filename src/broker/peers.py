@@ -3,10 +3,13 @@
 Um TCP bidirecional por vizinhança configurada; o menor (IPv4, porta TCP)
 abre a sessão. O EventCast reutiliza DELIVER e ACK; cada sentido tem a sua
 janela de envio e receção. A rede lógica do enunciado é uma linha (uma árvore):
-flooding com split horizon é suficiente, sem mapa global nem terceiro protocolo.
+interesses por próximo salto, anunciados por SubControl com split horizon. Não
+há mapa global nem terceiro protocolo. Só durante a sincronização inicial de
+um ramo desconhecido se encaminha conservadoramente.
 """
 
 import ipaddress
+import queue
 import socket
 import threading
 import time
@@ -14,14 +17,16 @@ from collections import deque
 
 from common.reliable import ReliableSender
 from common.seq import SeqTracker
-from common.topics import is_valid_topic
+from common.topics import candidate_filters, is_valid_filter, is_valid_topic
 from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
 CONNECT_TIMEOUT = 2.0
 HELLO_TIMEOUT = 5.0
 RETRY = 0.2
-STARTUP_GRACE = 10.0  
+STARTUP_GRACE = 10.0
+CONTROL_IO_TIMEOUT = 1.0
+ROUTE_SYNC_TIMEOUT = 3.0
 
 
 def endpoint_order(endpoint):
@@ -34,10 +39,29 @@ class PeerLink:
         self.conn = conn
         self.sender = ReliableSender(udp, udp_addr)
         self.tracker = SeqTracker()
+        self.remote_filters = set()        # interesses alcançáveis via este vizinho
+        self.remote_complete = False       # ramo ainda desconhecido até ao anúncio de estado
+        self.advertised_filters = set()    # último conjunto anunciado neste sentido
+        self.advertised_complete = None
+        self.outbox = queue.Queue()
+        self.send_lock = threading.Lock()
+        self.closed = threading.Event()
+        self.next_token = 1
 
     def enqueue(self, publication):
         topic, qos, mid, payload = publication
         self.sender.send(lambda seq: ec.encode(ec.Deliver(self.sid, seq, mid, topic, qos, payload)))
+
+
+class RouteSync:
+    """Barreira de controlo numa árvore; nunca bloqueia a thread de receção TCP."""
+
+    def __init__(self, origin):
+        self.origin = origin  # (PeerLink, token) ou None, se iniciada localmente
+        self.pending = set()
+        self.deadline = time.monotonic() + ROUTE_SYNC_TIMEOUT
+        self.done = threading.Event()
+        self.success = False
 
 
 class PeerManager:
@@ -53,6 +77,9 @@ class PeerManager:
         self.startup = {p: deque() for p in self.neighbors}
         self.startup_until = time.monotonic() + STARTUP_GRACE
         self.closed = False
+        self.local_filters = set()
+        self.syncs = set()
+        self.pending_syncs = {}           # (PeerLink, token) -> RouteSync
 
     def start(self):
         for endpoint in sorted(self.neighbors, key=endpoint_order):
@@ -66,10 +93,13 @@ class PeerManager:
         """A sessão só fica disponível para UDP depois de HELLO_ACK."""
         if not self._active() or endpoint in self.links or (addr, sid) in self.by_wire:
             raise sc.ProtocolError("sessão de broker duplicada ou terminada")
+        conn.settimeout(CONTROL_IO_TIMEOUT)
         link = PeerLink(endpoint, sid, addr, conn, self.udp)
         self.links[endpoint] = link
         self.by_wire[(addr, sid)] = link
         queued = self.startup.pop(endpoint, ())
+        self._refresh_routes_locked()
+        threading.Thread(target=self._write_control, args=(link,), daemon=True).start()
         for publication in queued:
             link.enqueue(publication)
         self.log(f"peer {endpoint[0]}:{endpoint[1]} ligado (SESSION {sid}, UDP {addr[1]})")
@@ -122,15 +152,37 @@ class PeerManager:
                     conn.close()
             self.stop.wait(RETRY)
 
-    def _watch(self, link):
-        """O TCP conserva a sessão; com flooding não há anúncios de filtros."""
+    def _write_control(self, link):
+        """Um único escritor por ligação; nenhum lock global durante I/O TCP."""
         try:
-            while self._active():
-                msg = sc.recv_msg(link.conn)
-                if isinstance(msg, sc.Bye):
+            while not link.closed.is_set():
+                msg = link.outbox.get()
+                if msg is None or link.closed.is_set():
                     break
-                raise sc.ProtocolError("pedido de controlo inesperado entre brokers")
-        except (OSError, sc.ConnectionClosed):
+                with link.send_lock:
+                    if link.closed.is_set():
+                        break
+                    sc.send_msg(link.conn, msg)
+        except OSError:
+            self._detach(link)
+
+    def _watch(self, link):
+        """Recebe anúncios e barreiras pela stream TCP, incluindo fragmentos."""
+        buffer = bytearray()
+        try:
+            while self._active() and not link.closed.is_set():
+                try:
+                    chunk = link.conn.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                for msg in sc.extract_messages(buffer):
+                    if isinstance(msg, sc.Bye):
+                        return
+                    self._handle_control(link, msg)
+        except OSError:
             pass
         except sc.ProtocolError as exc:
             self.log(f"peer {link.endpoint}: {exc}")
@@ -138,20 +190,151 @@ class PeerManager:
         finally:
             self._detach(link)
 
+    def update_local(self, filters):
+        """Callback do SessionStore sob o lock do estado local; não faz I/O."""
+        with self.lock:
+            if filters != self.local_filters:
+                self.local_filters = set(filters)
+                if self._active():
+                    self._refresh_routes_locked()
+
+    def _refresh_routes_locked(self):
+        """Anuncia deltas da união dos interesses locais e dos outros ramos.
+
+        Split horizon: não anuncia ao vizinho um interesse aprendido só por ele.
+        A disponibilidade inicial de cada ramo é propagada da mesma forma.
+        """
+        for endpoint, link in self.links.items():
+            filters = set(self.local_filters)
+            complete = True
+            for other in self.neighbors - {endpoint}:
+                branch = self.links.get(other)
+                if branch is not None:
+                    filters.update(branch.remote_filters)
+                    complete = complete and branch.remote_complete
+                elif other in self.startup:
+                    complete = False
+            # Ao perder a certeza, avisa antes de retirar filtros. Ao ganhá-la,
+            # anuncia todos os filtros antes de declarar o ramo completo.
+            if not complete and link.advertised_complete is not False:
+                link.outbox.put(sc.InterestState(False))
+            for flt in sorted(link.advertised_filters - filters):
+                link.outbox.put(sc.InterestUpdate(False, flt))
+            for flt in sorted(filters - link.advertised_filters):
+                link.outbox.put(sc.InterestUpdate(True, flt))
+            if complete and link.advertised_complete is not True:
+                link.outbox.put(sc.InterestState(True))
+            link.advertised_filters = filters
+            link.advertised_complete = complete
+
+    def _handle_control(self, link, msg):
+        with self.lock:
+            if self.links.get(link.endpoint) is not link:
+                return
+            if isinstance(msg, sc.InterestUpdate):
+                if not is_valid_filter(msg.filter):
+                    raise sc.ProtocolError("filtro de interesse inválido")
+                if msg.active:
+                    link.remote_filters.add(msg.filter)
+                else:
+                    link.remote_filters.discard(msg.filter)
+                self._refresh_routes_locked()
+            elif isinstance(msg, sc.InterestState):
+                link.remote_complete = msg.complete
+                self._refresh_routes_locked()
+            elif isinstance(msg, sc.RouteBarrier):
+                self._start_sync_locked((link, msg.token))
+            elif isinstance(msg, sc.RouteAck):
+                self._ack_sync_locked((link, msg.token))
+            else:
+                raise sc.ProtocolError("pedido de controlo inesperado entre brokers")
+
+    def synchronize(self):
+        """Espera pela propagação nos ramos ligados antes do SUB/UNSUB_ACK.
+
+        Só a thread do cliente espera; a receção TCP dos peers não bloqueia.
+        As mensagens de barreira seguem os deltas no mesmo TCP, por ordem.
+        """
+        with self.lock:
+            if not self._active():
+                return False
+            sync = self._start_sync_locked(None)
+        if not sync.done.wait(ROUTE_SYNC_TIMEOUT):
+            with self.lock:
+                self._finish_sync_locked(sync, False)
+        return sync.success
+
+    def _start_sync_locked(self, origin):
+        sync = RouteSync(origin)
+        self.syncs.add(sync)
+        for link in self.links.values():
+            if origin is not None and link is origin[0]:
+                continue
+            token = link.next_token
+            while (link, token) in self.pending_syncs:
+                token = token % 0xffffffff + 1
+            link.next_token = token % 0xffffffff + 1
+            key = (link, token)
+            sync.pending.add(key)
+            self.pending_syncs[key] = sync
+            link.outbox.put(sc.RouteBarrier(token))
+        if not sync.pending:
+            self._finish_sync_locked(sync, True)
+        return sync
+
+    def _ack_sync_locked(self, key):
+        sync = self.pending_syncs.pop(key, None)
+        if sync is not None:
+            sync.pending.discard(key)
+            if not sync.pending:
+                self._finish_sync_locked(sync, True)
+
+    def _finish_sync_locked(self, sync, success):
+        if sync not in self.syncs:
+            return
+        self.syncs.remove(sync)
+        for key in sync.pending:
+            self.pending_syncs.pop(key, None)
+        sync.pending.clear()
+        if success and sync.origin is not None:
+            link, token = sync.origin
+            if self.links.get(link.endpoint) is link:
+                link.outbox.put(sc.RouteAck(token))
+        sync.success = success
+        sync.done.set()
+
     def _remove_locked(self, link):
         if self.links.get(link.endpoint) is not link:
             return False
         del self.links[link.endpoint]
         self.by_wire.pop((link.udp_addr, link.sid), None)
+        link.closed.set()
+        link.outbox.put(None)
         link.sender.close()
+        if self._active():
+            self._refresh_routes_locked()
+        # Só se confirma a propagação em ramos ainda ligados. Uma nova sessão
+        # recebe de novo o estado integral; não herda anúncios da anterior.
+        for sync in list(self.syncs):
+            if sync.origin is not None and sync.origin[0] is link:
+                self._finish_sync_locked(sync, False)
+        for key in list(self.pending_syncs):
+            if key[0] is link:
+                self._ack_sync_locked(key)
         return True
 
     @staticmethod
     def _send_bye(link, reason):
+        # Não intercalar bytes de BYE com uma mensagem do escritor TCP.
+        # Em caso de bloqueio, o encerramento do socket termina a sessão.
+        if not link.send_lock.acquire(timeout=0.1):
+            return
         try:
             sc.send_msg(link.conn, sc.Bye(reason))
         except OSError:
             pass
+        finally:
+            link.send_lock.release()
 
     @staticmethod
     def _close_socket(link):
@@ -169,8 +352,9 @@ class PeerManager:
             self._close_socket(link)
 
     def forward(self, topic, qos, msg, exclude=None):
-        """Uma cópia por vizinho, exceto o que enviou a publicação (split horizon)."""
+        """Uma cópia por próximo salto interessado, nunca de volta à origem."""
         publication = (topic, qos, msg.msg_id, msg.payload)
+        candidates = set(candidate_filters(topic))
         with self.lock:
             if not self._active():
                 return
@@ -179,7 +363,8 @@ class PeerManager:
                     continue
                 link = self.links.get(endpoint)
                 if link is not None:
-                    link.enqueue(publication)
+                    if not link.remote_complete or candidates & link.remote_filters:
+                        link.enqueue(publication)
                 elif endpoint in self.startup and time.monotonic() < self.startup_until:
                     self.startup[endpoint].append(publication)
                 # Uma ligação que falhou não bloqueia as restantes, sem armazenamento persistente,
@@ -214,6 +399,10 @@ class PeerManager:
                     if queue:
                         self.log(f"peer {endpoint}: arranque sem ligação; descartadas {len(queue)} publicações")
                 self.startup.clear()
+                self._refresh_routes_locked()
+            for sync in list(self.syncs):
+                if time.monotonic() >= sync.deadline:
+                    self._finish_sync_locked(sync, False)
             for link in list(self.links.values()):
                 if link.sender.close_if_stalled(self.cfg.evict_after):
                     self._remove_locked(link)
@@ -228,6 +417,8 @@ class PeerManager:
     def close(self):
         with self.lock:
             self.closed = True
+            for sync in list(self.syncs):
+                self._finish_sync_locked(sync, False)
             links = list(self.links.values())
             for link in links:
                 self._remove_locked(link)

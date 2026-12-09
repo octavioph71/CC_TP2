@@ -62,6 +62,10 @@ class SubscriptionTable:
             self.remove(session, flt)
         self._by_session.pop(session, None)
 
+    def filters(self) -> Set[str]:
+        """Filtros com pelo menos um subscritor local, independentemente do QoS."""
+        return set(self._by_filter)
+
     def match(self, topic: str) -> Dict[int, int]:
         """
         Sessão -> qos para cada sessão interessada. Uma sessão aparece UMA vez,

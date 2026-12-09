@@ -28,10 +28,15 @@ passos: `recv_exact(3)` e depois `recv_exact(LENGTH)`.
 | `0x07` | `UNSUBSCRIBE` | sub → broker | `FILTER str8` |
 | `0x08` | `UNSUB_ACK` | broker → sub | `STATUS u8` |
 | `0x09` | `BYE` | qualquer | `REASON u8` (0 normal · 1 expulso por `evict_after` · 2 erro de protocolo) |
+| `0x10` | `INTEREST_UPDATE` | broker ↔ broker | `ACTIVE u8` (0 retirar, 1 anunciar) · `FILTER str8` |
+| `0x11` | `INTEREST_STATE` | broker ↔ broker | `COMPLETE u8` (0 ramo desconhecido/incompleto, 1 completo) |
+| `0x12` | `ROUTE_BARRIER` | broker ↔ broker | `TOKEN u32` (não nulo) |
+| `0x13` | `ROUTE_ACK` | broker ↔ broker | `TOKEN u32` (mesmo token da barreira nesse troço) |
 
 `str8` = comprimento `u8` + bytes UTF-8. `ROLE`: 1 publicador, 2 subscritor, 3 broker.
 `STATUS`: 0 ok  · 2 id em uso · 3 qos inválido · 4 tópico/filtro inválido · 5 tópico já pertence a outro
-publicador (o 1 fica livre). Não são necessários novos tipos de mensagem para o flooding.
+publicador (o 1 fica livre). Os tipos 0x10–0x13 são exclusivos de sessões entre brokers;
+os números multibyte são big-endian.
 
 **Quem fala com o broker.** O `HELLO` traz o `--id` e a porta UDP do cliente. O broker responde com
 um `SESSION` de 2 B único, e é esse número que o cliente põe em cada datagrama UDP: um datagrama
@@ -62,7 +67,7 @@ parciais e extrai todas as mensagens completas pela regra TYPE/LENGTH. Uma respo
 subscrição não impede o processamento de UDP; um BYE parcial tem prioridade para evitar registar
 datagramas antigos de uma sessão em encerramento.
 
-### 1.1 Subscrições dinâmicas (fase 4, um broker)
+### 1.1 Subscrições dinâmicas (fase 4)
 
 - `subscribe` é aplicado primeiro, pela ordem do ficheiro. As ações `at` contam desde a entrada em
   `main` (antes de ler a configuração e estabelecer a sessão), em relógio monótono; ordenam-se pelo
@@ -74,6 +79,7 @@ datagramas antigos de uma sessão em encerramento.
 - Cada pedido tem uma resposta `SUB_ACK` ou `UNSUB_ACK`. Como não existe identificador de pedido,
   há no máximo um pedido de controlo pendente por sessão; não se faz pipelining de pedidos TCP.
   O `select` mantém a receção e os ACK EventCast a funcionar enquanto se aguarda a resposta.
+  Com vários brokers, o ACK de sucesso aguarda a propagação pelos ramos ligados (secção 8.2).
 - O broker altera a tabela sob o lock do estado. A seleção de destinatários de uma publicação
   usa o mesmo lock: a partir da alteração, publicações novas seguem apenas os filtros atuais.
   Se ainda houver um filtro sobreposto, a entrega continua, com o QoS recalculado.
@@ -254,6 +260,8 @@ com um `ACK` próprio.
 | `HELLO` sem resposta | 5 s | o cliente desiste; o broker larga a ligação |
 | `REGISTER` sem resposta | 5 s por pedido | o publicador termina com erro, fecha os sockets; o prazo inclui cabeçalho e corpo |
 | `SUBSCRIBE` / `UNSUBSCRIBE` sem resposta | 5 s por pedido | o subscritor termina com erro sem bloquear a receção UDP enquanto espera |
+| Barreira de propagação entre brokers | 3 s | não confirma sucesso; o broker fecha a sessão do cliente com BYE=2 se a sua barreira expirar |
+| I/O TCP entre brokers após HELLO | 1 s | escritor: falha de envio encerra a ligação; leitor: timeout de inatividade mantém a stream e o fragmento recebido |
 | `start_after` (configuração) | conforme configuração | começa a publicar após HELLO_ACK e depois de concluídos os REGISTER, sem reiniciar a espera |
 
 **Porque estes valores.** Um RTO de 200 ms é muito maior do que o RTT numa rede sem filas (alguns ms,
@@ -381,13 +389,76 @@ RTO inicial 200 ms com backoff limitado a 400 ms e tick de 50 ms.
 
 ### 8.2 Encaminhamento e garantias
 
-Foi escolhido flooding com split horizon, alternativa explicitamente aceite na secção 3.5 do
-enunciado. Cada publicação nova é encaminhada uma vez a cada vizinho, exceto o de origem,
-e aos subscritores locais interessados. Não propagamos filtros: estes são consultados no broker
-do subscritor no instante de aceitação da publicação. Uma subscrição dinâmica remota funciona
-sem atualizar rotas, mas mesmo publicações sem interessados atravessam a linha. Este compromisso
-privilegia simplicidade e evita convergência de anúncios, em troca de maior custo no plano de dados.
-Split horizon basta na linha (ou árvore); não impede ciclos em grafos com ciclos.
+Foi escolhido encaminhamento seletivo por propagação de interesses, a alternativa ao flooding
+indicada na secção 3.5 do enunciado. Cada broker conhece apenas os seus vizinhos configurados,
+não a topologia global. A linha de três brokers é uma árvore; não há necessidade de escolher o
+menor caminho nem de implementar Dijkstra, Bellman-Ford ou um terceiro protocolo.
+
+**Estado e plano de controlo.** `PeerManager` mantém o conjunto de filtros dos subscritores locais
+(`local_filters`) e, em cada `PeerLink`, os filtros alcançáveis através daquele vizinho
+(`remote_filters`) e os últimos filtros anunciados a esse vizinho (`advertised_filters`).
+Para anunciar ao vizinho V, calcula-se a união dos interesses locais e dos aprendidos de todos
+os outros vizinhos. Não se anuncia de volta uma rota aprendida exclusivamente de V (split horizon).
+Apenas as diferenças são enviadas: `INTEREST_UPDATE(1, filtro)` acrescenta um interesse;
+`INTEREST_UPDATE(0, filtro)` retira-o. São anúncios de presença, não de uma sessão individual.
+Vários subscritores com o mesmo filtro não originam várias rotas. Um cancelamento, BYE, EOF ou
+expulsão só retira o interesse quando não resta outro subscritor/ramo que o justifique.
+Não se agregam prefixos diferentes: isso poderia anunciar interesse em estações não subscritas.
+Não é necessário anunciar QoS: conserva-se o QoS do fluxo entre brokers e calcula-se o efetivo
+no broker de destino.
+
+**Sincronização.** Na abertura de cada ligação envia-se o estado atual por anúncios e
+`INTEREST_STATE(COMPLETE)`. Um ramo ainda desconhecido (por exemplo, o broker intermédio ainda
+não arrancou) é tratado conservadoramente: encaminha-se nesse ramo até se conhecer o estado.
+O estado de completude é também propagado com split horizon. Em regime estável, um conjunto
+vazio completo significa que não se envia nenhuma publicação nessa direção. Ao religar, os
+interesses da sessão anterior não são reutilizados; anuncia-se novamente o estado corrente.
+
+**Subscrições dinâmicas.** Os deltas seguem na mesma stream TCP que as mensagens `ROUTE_BARRIER`.
+Antes do SUB_ACK/UNSUB_ACK de sucesso, a thread do cliente inicia uma barreira nos vizinhos
+ligados; cada recetor envia novas barreiras aos seus outros vizinhos e só devolve `ROUTE_ACK`
+quando os ramos descendentes confirmarem. Cada token é local à ligação e ao sentido. O TCP
+preserva a ordem entre anúncios e barreiras, garantindo que os anúncios anteriores foram
+processados pelos brokers alcançáveis através dessas sessões antes do ACK ao cliente. Não há
+uma espera global nem bloqueio na thread de receção dos peers: a barreira é um estado pendente
+por ligação. Há um escritor TCP por peer com fila própria e um leitor que conserva fragmentos.
+O lock do estado local precede o lock de peers; nenhum escritor mantém o lock global durante
+I/O TCP. Barreiras simultâneas nos dois sentidos não esperam uma pela outra.
+Se uma barreira iniciada pelo cliente expirar (3 s, inferior ao timeout de 5 s do cliente),
+o broker termina essa sessão com BYE=2 e não anuncia sucesso falso. Uma ligação removida deixa
+de contar como ramo alcançável; uma ligação futura sincroniza o estado de novo. O ACK não é uma
+garantia de entrega perante falhas permanentes ou mudanças de conectividade concorrentes.
+
+**Plano de dados.** Para um tópico `r/s/m`, cada vizinho é consultado com os três filtros possíveis
+(`r/s/m`, `r/s/*`, `r/*`). Se há interseção com os filtros aprendidos, envia-se uma única cópia,
+mesmo com vários filtros correspondentes. Não se reenvia ao vizinho de origem. O processamento
+local dos subscritores mantém-se independente. O encaminhamento usa o estado no instante da
+seleção; publicações já aceites em filas UDP não são retiradas quando a rota desaparece, e
+retransmissões pendentes podem chegar após o cancelamento. Não há ordenação global entre dados e
+alterações de subscrição; em conectividade estável, novas publicações após o ACK da alteração
+usam os novos interesses. Split horizon é suficiente na linha/árvore, não num grafo arbitrário
+com ciclos.
+
+Exemplo de controlo (hexadecimal, cabeçalho TYPE/LENGTH e corpo):
+
+```
+10 00 09 01 07 6e 6f 72 74 68 2f 2a  INTEREST_UPDATE(1,north/*), 12 B
+10 00 09 00 07 6e 6f 72 74 68 2f 2a  INTEREST_UPDATE(0,north/*), 12 B
+11 00 01 01                          INTEREST_STATE(1), 4 B
+12 00 04 00 00 00 01                 ROUTE_BARRIER(1), 7 B
+13 00 04 00 00 00 01                 ROUTE_ACK(1), 7 B
+```
+
+Exemplo após as sessões TCP estarem abertas:
+
+```
+ broker1                       broker2                       broker3             sub
+   |                              |                             |<- SUBSCRIBE(2,north/*)-|
+   |<- INTEREST_UPDATE(1,north/*)-|<- INTEREST_UPDATE(1,north/*)-|                        |
+   |<- ROUTE_BARRIER(token=8) ----|<- ROUTE_BARRIER(token=3) ---|                        |
+   |-- ROUTE_ACK(token=8) ------->|-- ROUTE_ACK(token=3) ------>|-- SUB_ACK(0) ---------->|
+   |-- DELIVER(topic=north/s/t) ->|-- DELIVER(topic=north/s/t) ->|-- DELIVER ------------->|
+```
 
 Reutiliza-se DELIVER para transporte entre vizinhos. Conservam-se tópico, MSG_ID, payload e
 QoS original do fluxo; só SESSION e SEQ mudam por troço. O QoS final é calculado no broker local
@@ -413,7 +484,8 @@ broker1                     broker2                     broker3
 As filas são independentes por troço. O ACK confirma aceitação nas filas, não entrega final.
 Para o arranque simultâneo existe uma fila temporária de até 10 s para vizinhos ainda não ligados;
 publicações já aceites são encaminhadas quando a ligação inicial fica pronta. No CORE, arrancar os
-brokers e confirmar as sessões antes dos publicadores. Se um vizinho ficar sem progresso durante
+brokers e confirmar as sessões e interesses antes dos publicadores. O flooding transitório
+para ramos desconhecidos preserva o comportamento de arranque anterior. Se um vizinho ficar sem progresso durante
 `evict_after`, o emissor é fechado, a sessão TCP termina (BYE=1) e o iniciador tenta reconectar.
 Não há armazenamento durável/replay após falha do broker: publicações pendentes podem perder-se
 se um peer ficar indisponível durante demasiado tempo. Este comportamento não é uma garantia
@@ -421,11 +493,32 @@ end-to-end perante falhas de processo; os testes de perda de pacotes usam broker
 
 ### 8.3 Custo e validação
 
-Por publicação, o flooding sem perdas transmite um DELIVER e recebe um ACK em cada ligação
-lógica que atravessa, mesmo sem interesse. Não há anúncios de filtros entre brokers, apenas a
-abertura/fecho TCP e respetivas mensagens de controlo. Para quantificar o custo, capturar L2 e L3
-separadamente e comparar DELIVER distintos, tentativas totais, ACK e pacotes TCP com o mínimo
-necessário para a distribuição interessada (ver `core/README.md` e `core/custo.py`).
+Em regime estável, cada publicação atravessa apenas os troços com interesse remoto. Por cada
+DELIVER enviado, há o ACK EventCast correspondente (e possíveis retransmissões). O custo de
+controlo adicional inclui anúncios, retiradas, estado de completude e barreiras/ACKs por alteração.
+O compromisso é vantajoso quando muitas publicações não interessam a todos os ramos; com poucos
+dados, todos interessados ou subscrições a mudar muito frequentemente, o custo do controlo pode
+superar a poupança. Não se deve confundir o número de mensagens SubControl com o número de
+segmentos TCP numa captura.
 
-A validação local desta revisão está em `doc/validacao_fase4.md`. Os resultados CORE T1–T4 são
-históricos; a versão atual ainda tem de ser executada no CORE.
+O cenário T5 (`core/cfg/t5_brokers`) contém 160 publicações. Em loopback, com os mesmos fluxos e
+filtros e cadência acelerada, observou-se (sem perdas, contando DELIVER entre brokers, não ACKs):
+
+| Sentido | Flooding anterior | Encaminhamento seletivo |
+|---|---:|---:|
+| b1 → b2 | 120 | 90 |
+| b2 → b3 | 120 | 60 |
+| b3 → b2 | 40 | 40 |
+| b2 → b1 | 40 | 40 |
+| Total | 320 | 230 |
+
+Poupança de 90 DELIVER (28,125 %), sem perda de publicações interessadas. A contagem foi feita
+nos emissores de troço, não por captura PCAP. Para validar na topologia CORE, capturar L2 e L3
+separadamente e comparar DELIVER distintos, tentativas totais, ACK, pacotes TCP e bytes de controlo
+com o mínimo necessário (`core/custo.py`). O código de flooding original está no commit 106e968;
+não se acrescentou um modo de execução ao contrato. Os resultados CORE T1–T4 são históricos;
+os seis cenários têm de ser validados pelo grupo nesta versão.
+
+A validação local de encaminhamento está em `test/fase4.py`: seletividade, custo T5, confirmação
+imediata de rotas, sobreposição, retiradas por EOF/expulsão, reconexão, arranque tardio, barreiras
+simultâneas, mensagens binárias e perdas entre brokers. Não substitui as capturas exigidas.

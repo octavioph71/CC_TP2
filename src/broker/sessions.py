@@ -1,7 +1,7 @@
 """Estado partilhado do broker: sessões, registos e subscrições.
 
-Todas as estruturas são protegidas pelo mesmo Lock. A classe não faz I/O:
-quem envia TCP/UDP é sempre broker.py.
+Todas as estruturas são protegidas pelo mesmo Lock. A classe não faz I/O.
+O callback de filtros recebe uma cópia do estado sob o lock, sem fazer I/O.
 """
 
 import threading
@@ -33,6 +33,11 @@ class SessionStore:
         self.topic_owner = {}  
         self.table = SubscriptionTable()
         self.next_sid = 1
+        self.on_filters_changed = None
+
+    def _notify_filters_locked(self):
+        if self.on_filters_changed is not None:
+            self.on_filters_changed(self.table.filters())
 
     def create(self, hello, ip, sock):
         """Devolve a sessão ou None se o node_id já estiver em uso."""
@@ -63,6 +68,8 @@ class SessionStore:
         del self.sessions[session.sid]
         self.by_id.pop(session.node_id, None)
         self.table.remove_session(session.sid)
+        if session.role == sc.ROLE_SUBSCRIBER:
+            self._notify_filters_locked()
         for topic, _ in session.topics.values():
             self.topic_owner.pop(topic, None)
         return True
@@ -98,6 +105,7 @@ class SessionStore:
             if self.sessions.get(session.sid) is not session:
                 return sc.SubAck(sc.ST_MALFORMED)
             self.table.add(session.sid, msg.filter, msg.qos)
+            self._notify_filters_locked()
         return sc.SubAck(sc.ST_OK)
 
     def unsubscribe(self, session, msg):
@@ -108,6 +116,7 @@ class SessionStore:
                 return sc.UnsubAck(sc.ST_MALFORMED)
             # Idempotente: cancelar um filtro ausente deixa-o ausente.
             self.table.remove(session.sid, msg.filter)
+            self._notify_filters_locked()
         return sc.UnsubAck(sc.ST_OK)
 
     def publisher(self, msg, addr):

@@ -43,6 +43,7 @@ class Broker:
         self.udp.bind((self.cfg.bind, self.cfg.data_port))
         self.udp.settimeout(0.1)
         self.peers = PeerManager(self.cfg, self.node_id, self.stop, self.tcp, self.udp, self.log)
+        self.state.on_filters_changed = self.peers.update_local
         for loop in (self._accept_loop, self._data_loop, self._timer_loop):
             threading.Thread(target=loop, daemon=True).start()
         self.log(f"à escuta em {self.cfg.bind} (TCP {self.cfg.control_port}, UDP {self.cfg.data_port})")
@@ -140,6 +141,11 @@ class Broker:
                 reply = self.state.unsubscribe(session, msg)
             else:
                 raise Violation(f"{type(msg).__name__} não é permitido a este papel")
+            # Um ACK de subscrição bem-sucedido não precede os anúncios aos
+            # brokers ligados. A thread UDP e as restantes sessões não esperam.
+            if (isinstance(reply, (sc.SubAck, sc.UnsubAck)) and reply.status == sc.ST_OK
+                    and self.peers is not None and not self.peers.synchronize()):
+                raise Violation("prazo de propagação de interesses excedido")
             sc.send_msg(session.sock, reply)
 
     def _send_session_bye(self, session, reason):
