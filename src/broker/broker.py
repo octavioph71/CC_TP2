@@ -11,6 +11,7 @@ import sys
 import threading
 
 from broker.sessions import SessionStore
+from broker.peers import PeerManager
 from common.reliable import ReliableSender
 from protocol import eventcast as ec
 from protocol import subcontrol as sc
@@ -27,6 +28,7 @@ class Broker:
     def __init__(self, cfg, node_id, stop):
         self.cfg, self.node_id, self.stop = cfg, node_id, stop
         self.state = SessionStore()
+        self.peers = None
 
     def log(self, text):
         print(f"[{self.node_id}] {text}", flush=True)
@@ -40,11 +42,15 @@ class Broker:
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind((self.cfg.bind, self.cfg.data_port))
         self.udp.settimeout(0.1)
+        self.peers = PeerManager(self.cfg, self.node_id, self.stop, self.tcp, self.udp, self.log)
         for loop in (self._accept_loop, self._data_loop, self._timer_loop):
             threading.Thread(target=loop, daemon=True).start()
         self.log(f"à escuta em {self.cfg.bind} (TCP {self.cfg.control_port}, UDP {self.cfg.data_port})")
+        self.peers.start()
 
     def shutdown(self):
+        if self.peers is not None:
+            self.peers.close()
         with self.state.lock:
             sessions = list(self.state.sessions.values())
         for session in sessions:
@@ -71,7 +77,12 @@ class Broker:
         session = None
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            session = self._handshake(conn, ip)
+            conn.settimeout(HELLO_TIMEOUT)
+            hello = sc.recv_msg(conn)
+            if isinstance(hello, sc.Hello) and hello.role == sc.ROLE_BROKER:
+                self.peers.accept(conn, ip, hello)
+                return
+            session = self._handshake(conn, ip, hello)
             while session and not self.stop.is_set():
                 msg = sc.recv_msg(conn)
                 if isinstance(msg, sc.Bye):
@@ -91,10 +102,8 @@ class Broker:
                 session.sender.close()
             conn.close()
 
-    def _handshake(self, conn, ip):
+    def _handshake(self, conn, ip, hello):
         """HELLO -> HELLO_ACK (traz a porta de dados). Devolve a sessão, ou None se o id já está em uso."""
-        conn.settimeout(HELLO_TIMEOUT)
-        hello = sc.recv_msg(conn)
         if not isinstance(hello, sc.Hello):
             raise Violation("pedido antes do HELLO")
         if hello.role not in (sc.ROLE_PUBLISHER, sc.ROLE_SUBSCRIBER) or not hello.node_id or hello.udp_port == 0:
@@ -157,6 +166,8 @@ class Broker:
                 continue
             if isinstance(msg, ec.Publish):
                 self._on_publish(msg, addr)
+            elif isinstance(msg, ec.Deliver):
+                self._on_peer_deliver(msg, addr)
             elif isinstance(msg, ec.Ack):
                 self._on_ack(msg, addr)
 
@@ -164,7 +175,7 @@ class Broker:
         with self.state.lock:
             pub = self.state.publisher(msg, addr)
             if pub is None:
-                return                                  # quem é este? descarta
+                return                                 
             topic, flow_qos = pub.topics[msg.topic_id]
             # Valida antes de avançar o SEQ ou confirmar: o tópico por extenso
             # torna o cabeçalho DELIVER maior que o PUBLISH.
@@ -174,7 +185,7 @@ class Broker:
             is_new = pub.tracker.receive(msg.seq)
             hole_opened = pub.tracker.holes > holes
             ack = None
-            if pub.tracker.has(msg.seq):                # novo ou repetido: confirma (o ACK anterior pode ter-se perdido)
+            if pub.tracker.has(msg.seq):               
                 ack = ec.encode(ec.Ack(pub.sid, msg.seq, pub.tracker.next))
             # A seleção sob o lock define o instante de aceitação da publicação.
             # Uma alteração posterior não cancela entregas já selecionadas.
@@ -185,6 +196,8 @@ class Broker:
                 self.log(f"{pub.node_id}: buraco: esperava SEQ {expected}, chegou {msg.seq}")
             for sub, qos in targets:
                 self._deliver(sub, qos, msg, topic)
+            if self.peers is not None:
+                self.peers.forward(topic, flow_qos, msg)
 
         # A thread UDP só confirma depois de aceitar as entregas nas filas.
         # Não espera pelos ACK dos subscritores: a fiabilidade é por troço.
@@ -198,7 +211,29 @@ class Broker:
     def _deliver(sub, qos, msg, topic):
         sub.sender.send(lambda seq: ec.encode(ec.Deliver(sub.sid, seq, msg.msg_id, topic, qos, msg.payload)))
 
+    def _on_peer_deliver(self, msg, addr):
+        """Publicação de um broker vizinho; mantém MSG_ID, tópico e QoS do fluxo."""
+        if self.peers is None:
+            return
+        accepted = self.peers.receive(msg, addr)
+        if accepted is None:
+            return
+        source, is_new, ack = accepted
+        if is_new:
+            with self.state.lock:
+                targets = self.state.interested(msg.topic, msg.qos)
+            for sub, qos in targets:
+                self._deliver(sub, qos, msg, msg.topic)
+            self.peers.forward(msg.topic, msg.qos, msg, exclude=source)
+        # Confirma a aceitação, não a entrega final; repetidos não voltam a entrar nas filas.
+        try:
+            self.udp.sendto(ec.encode(ack), addr)
+        except OSError:
+            pass
+
     def _on_ack(self, msg, addr):
+        if self.peers is not None and self.peers.ack(msg, addr):
+            return
         with self.state.lock:
             sub = self.state.subscriber(msg, addr)
         if sub is not None and sub.sender is not None:
@@ -207,6 +242,8 @@ class Broker:
     def _timer_loop(self):
         """Retransmite o que expirou e expulsa quem passou evict_after sem confirmar nada."""
         while not self.stop.wait(TICK):
+            if self.peers is not None:
+                self.peers.tick()
             with self.state.lock:
                 subs = [s for s in self.state.sessions.values() if s.sender is not None]
             for sub in subs:

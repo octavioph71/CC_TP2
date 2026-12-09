@@ -1,10 +1,10 @@
-# Especificação dos protocolos — fases 1–3 e subscrições dinâmicas da fase 4
+# Especificação dos protocolos — fases 1–4
 
 SubControl (TCP, controlo) e EventCast (UDP, dados). Todos os campos são inteiros sem sinal em
 *network byte order* (big-endian), construídos e lidos byte a byte com `struct`. A fase 1 é a sessão e a
 entrega; a fase 2 acrescenta a fiabilidade sobre o UDP (secção 5). A fase 3 distingue a identidade
 da publicação da sequência de transmissão. A fase 4 já permite subscrições e cancelamentos
-durante a execução; falta a comunicação entre brokers vizinhos.
+durante a execução e encaminhamento fiável entre brokers vizinhos (secção 8).
 
 ## 1. SubControl — sobre TCP
 O TCP é uma stream de bytes, por isso cada mensagem leva um cabeçalho de 3 bytes e é lida em dois
@@ -19,6 +19,7 @@ passos: `recv_exact(3)` e depois `recv_exact(LENGTH)`.
 | TYPE | Mensagem | Sentido | Corpo |
 |---|---|---|---|
 | `0x01` | `HELLO` | cliente → broker | `ROLE u8` · `UDP_PORT u16` · `ID str8` |
+| `0x01` | `HELLO` | broker → broker | `ROLE=3 u8` · `UDP_PORT u16` · `CONTROL_PORT u16` · `ID str8` |
 | `0x02` | `HELLO_ACK` | broker → cliente | `STATUS u8` · `DATA_PORT u16` · `SESSION u16` |
 | `0x03` | `REGISTER` | pub → broker | `QOS u8` · `TOPIC str8` |
 | `0x04` | `REGISTER_ACK` | broker → pub | `STATUS u8` · `TOPIC_ID u16` |
@@ -28,9 +29,9 @@ passos: `recv_exact(3)` e depois `recv_exact(LENGTH)`.
 | `0x08` | `UNSUB_ACK` | broker → sub | `STATUS u8` |
 | `0x09` | `BYE` | qualquer | `REASON u8` (0 normal · 1 expulso por `evict_after` · 2 erro de protocolo) |
 
-`str8` = comprimento `u8` + bytes UTF-8. `ROLE`: 1 publicador, 2 subscritor.
+`str8` = comprimento `u8` + bytes UTF-8. `ROLE`: 1 publicador, 2 subscritor, 3 broker.
 `STATUS`: 0 ok  · 2 id em uso · 3 qos inválido · 4 tópico/filtro inválido · 5 tópico já pertence a outro
-publicador (o 1 fica livre). Reservados: `0x10–0x1F` (brokers).
+publicador (o 1 fica livre). Não são necessários novos tipos de mensagem para o flooding.
 
 **Quem fala com o broker.** O `HELLO` traz o `--id` e a porta UDP do cliente. O broker responde com
 um `SESSION` de 2 B único, e é esse número que o cliente põe em cada datagrama UDP: um datagrama
@@ -129,7 +130,7 @@ Primeiro byte comum (o tipo e a garantia partilham um byte, para poupar bytes):
 | `TOPIC_ID` | 2 | par (tópico, QoS), recebido no `REGISTER_ACK` (evita repetir o tópico em cada datagrama) |
 | conteúdo | resto | opaco; o tamanho é o do datagrama menos 11 B (sem campo `LENGTH`) |
 
-**DELIVER** (broker → subscritor), cabeçalho de **10 B** + tópico:
+**DELIVER** (broker → subscritor ou broker vizinho), cabeçalho de **10 B** + tópico:
 
 | Campo | B | Significado |
 |---|---|---|
@@ -335,7 +336,7 @@ retransmitido, e o 2 (já confirmado) não volta a seguir.
 Os resultados históricos abaixo foram documentados na versão anterior com `test/loss/sitecustomize.py`,
 que não acompanhava o ZIP. A nova bateria `test/regression.py` usa `test/loss/launch.py` para ativar
 explicitamente perdas em todos os envios UDP e contabilizar os descartes; o código de produção não é
-alterado para simular perdas. Consultar `ALTERACOES.md` para os resultados novos. Falta repetir os
+alterado para simular perdas. Consultar `doc/validacao_fase4.md` para a validação desta revisão. Falta repetir os
 testes na topologia do CORE.
 
 | Teste | Condições | O que se observou |
@@ -349,11 +350,82 @@ testes na topologia do CORE.
 Os testes B e C foram repetidos 12 vezes em paralelo (24 processos numa só CPU) sem falhas, depois de
 baixar o teto do RTO (5.2).
 
-## 8. Fica para as fases seguintes
+## 8. Comunicação entre brokers (fase 4)
 
-A identidade G2 por `(tópico, MSG_ID)` já está implementada e o fan-out foi exercitado localmente.
-Os colegas acrescentaram a topologia e registos históricos T1–T4 em `core/`. Esta revisão acrescenta
-`UNSUBSCRIBE`, ações `at` e as correções 9–12. Os testes novos estão em `test/regression.py` e
-as decisões desta revisão em `CHANGELOG_2026-12-09.md`. Falta repetir a validação da nova versão no
-CORE e implementar sessões e encaminhamento entre brokers vizinhos (`peer`). Os registos históricos
-não são resultados da nova revisão.
+### 8.1 Sessões e estado
+
+A topologia lógica é uma linha com `peer` recíprocos: b1 — b2 — b3. Não há ligação b1—b3.
+Cada broker conhece só os endpoints de controlo configurados. `PeerManager` em `src/broker/peers.py`
+mantém uma ligação TCP bidirecional por vizinho, uma janela de envio e um `SeqTracker` de receção
+por ligação. Para evitar duas ligações TCP para o mesmo vizinho, o menor par (IPv4 numérico, porta
+TCP) inicia a ligação e o maior aceita. O iniciador tenta novamente a cada 200 ms; timeout de
+connect 2 s e de HELLO 5 s. A ligação usa a IP de bind como origem, também para TCP.
+
+O HELLO mantém TYPE=1. Para ROLE=3 acrescenta CONTROL_PORT (2 B) antes do ID, para identificar
+o endpoint do vizinho apesar da porta TCP de origem ser efémera. O recetor valida o endereço IP e
+CONTROL_PORT face a `peer`; rejeita iniciadores incorretos, ligações duplicadas e portas inválidas.
+O HELLO_ACK mantém os mesmos campos e o mesmo tamanho. `SESSION` é atribuído pelo aceitante,
+usado em ambos os sentidos; a chave de receção de peer é (IP, porta UDP, SESSION). Os estados de
+clientes e de peers são separados. Não é autenticação criptográfica.
+
+Exemplo completo (portas 7310 = 0x1c8e e 7311 = 0x1c8f, ID broker1 com 7 bytes):
+
+```
+01 00 0d | 03 | 1c 8f | 1c 8e | 07 62 72 6f 6b 65 72 31
+02 00 05 | 00 | 1c 8f | 00 01
+```
+
+A primeira mensagem tem 16 B; a segunda, 8 B. A sessão lógica pode transportar publicações
+em ambos os sentidos. A janela de envio de cada sentido continua a 16, a de receção a 32,
+RTO inicial 200 ms com backoff limitado a 400 ms e tick de 50 ms.
+
+### 8.2 Encaminhamento e garantias
+
+Foi escolhido flooding com split horizon, alternativa explicitamente aceite na secção 3.5 do
+enunciado. Cada publicação nova é encaminhada uma vez a cada vizinho, exceto o de origem,
+e aos subscritores locais interessados. Não propagamos filtros: estes são consultados no broker
+do subscritor no instante de aceitação da publicação. Uma subscrição dinâmica remota funciona
+sem atualizar rotas, mas mesmo publicações sem interessados atravessam a linha. Este compromisso
+privilegia simplicidade e evita convergência de anúncios, em troca de maior custo no plano de dados.
+Split horizon basta na linha (ou árvore); não impede ciclos em grafos com ciclos.
+
+Reutiliza-se DELIVER para transporte entre vizinhos. Conservam-se tópico, MSG_ID, payload e
+QoS original do fluxo; só SESSION e SEQ mudam por troço. O QoS final é calculado no broker local
+como mínimo do QoS original e do máximo dos filtros correspondentes. A identidade de ponta a ponta
+continua a ser (tópico, MSG_ID), assumindo tópicos distintos por publicador conforme enunciado.
+Uma retransmissão de peer é confirmada novamente mas não desencadeia novo fan-out (SeqTracker).
+G1 admite duplicados no subscritor final, G2 elimina-os como nas fases anteriores. Não é necessário
+introduzir um terceiro protocolo nem alterar os formatos dos clientes.
+
+```
+broker1                     broker2                     broker3
+ |-- HELLO(3,7311,7310,b1) -->|                            |
+ |<- HELLO_ACK(0,7311,1) -----|                            |
+ |                           |-- HELLO(3,7311,7310,b2) -->|
+ |                           |<- HELLO_ACK(0,7311,1) -----|
+ |-- DELIVER(sess=1,seq=0,msg=17,topic=T,qos=2,payload=x)->|
+ |<- ACK(sess=1,seq=0,next=1)-|                            |
+ |                           |-- DELIVER(sess=1,seq=0,msg=17,topic=T,qos=2,payload=x)->|
+ |                           |<- ACK(sess=1,seq=0,next=1)-|
+ |                           |                            |--> DELIVER ao subscritor interessado
+```
+
+As filas são independentes por troço. O ACK confirma aceitação nas filas, não entrega final.
+Para o arranque simultâneo existe uma fila temporária de até 10 s para vizinhos ainda não ligados;
+publicações já aceites são encaminhadas quando a ligação inicial fica pronta. No CORE, arrancar os
+brokers e confirmar as sessões antes dos publicadores. Se um vizinho ficar sem progresso durante
+`evict_after`, o emissor é fechado, a sessão TCP termina (BYE=1) e o iniciador tenta reconectar.
+Não há armazenamento durável/replay após falha do broker: publicações pendentes podem perder-se
+se um peer ficar indisponível durante demasiado tempo. Este comportamento não é uma garantia
+end-to-end perante falhas de processo; os testes de perda de pacotes usam brokers ativos.
+
+### 8.3 Custo e validação
+
+Por publicação, o flooding sem perdas transmite um DELIVER e recebe um ACK em cada ligação
+lógica que atravessa, mesmo sem interesse. Não há anúncios de filtros entre brokers, apenas a
+abertura/fecho TCP e respetivas mensagens de controlo. Para quantificar o custo, capturar L2 e L3
+separadamente e comparar DELIVER distintos, tentativas totais, ACK e pacotes TCP com o mínimo
+necessário para a distribuição interessada (ver `core/README.md` e `core/custo.py`).
+
+A validação local desta revisão está em `doc/validacao_fase4.md`. Os resultados CORE T1–T4 são
+históricos; a versão atual ainda tem de ser executada no CORE.

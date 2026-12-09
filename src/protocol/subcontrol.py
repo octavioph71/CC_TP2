@@ -5,6 +5,7 @@ Mensagem = TYPE (1 B) · LENGTH (2 B) · corpo (LENGTH B). O TCP é uma stream d
 lê-se o cabeçalho (3 B) e depois exatamente LENGTH bytes (recv_exact).
 
     HELLO         cliente -> broker   ROLE 1 B · UDP_PORT 2 B · ID str8
+    HELLO         broker -> broker    ROLE=3 · UDP_PORT 2 B · CONTROL_PORT 2 B · ID str8
     HELLO_ACK     broker -> cliente   STATUS 1 B · DATA_PORT 2 B · SESSION 2 B
     REGISTER      pub -> broker       QOS 1 B · TOPIC str8
     REGISTER_ACK  broker -> pub       STATUS 1 B · TOPIC_ID 2 B
@@ -28,7 +29,7 @@ HEADER_SIZE = 3
 T_HELLO, T_HELLO_ACK, T_REGISTER, T_REGISTER_ACK = 1, 2, 3, 4
 T_SUBSCRIBE, T_SUB_ACK, T_UNSUBSCRIBE, T_UNSUB_ACK, T_BYE = 5, 6, 7, 8, 9
 
-ROLE_PUBLISHER, ROLE_SUBSCRIBER = 1, 2
+ROLE_PUBLISHER, ROLE_SUBSCRIBER, ROLE_BROKER = 1, 2, 3
 
 ST_OK, ST_ID_IN_USE, ST_MALFORMED, ST_BAD_TOPIC, ST_TOPIC_TAKEN = 0, 2, 3, 4, 5
 
@@ -48,6 +49,7 @@ class Hello:
     role: int
     udp_port: int
     node_id: str
+    control_port: int = 0  
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,12 @@ def _expect_len(body, n):
 def encode(msg):
     if isinstance(msg, Hello):
         msg_type = T_HELLO
-        body = bytes([msg.role]) + _u16(msg.udp_port) + _str8(msg.node_id)
+        body = bytes([msg.role]) + _u16(msg.udp_port)
+        if msg.role == ROLE_BROKER:
+            body += _u16(msg.control_port)
+        elif msg.control_port:
+            raise ValueError("CONTROL_PORT apenas no HELLO de broker")
+        body += _str8(msg.node_id)
     elif isinstance(msg, HelloAck):
         msg_type = T_HELLO_ACK
         body = bytes([msg.status]) + _u16(msg.data_port) + _u16(msg.session)
@@ -165,8 +172,13 @@ def encode(msg):
 def decode(msg_type, body):
     """Interpreta o corpo de uma mensagem já delimitada. Só verifica a estrutura."""
     if msg_type == T_HELLO:
-        node_id = _str8_at(body, 3)                    
-        return Hello(role=body[0], udp_port=_u16_at(body, 1), node_id=node_id)
+        if len(body) < 4:
+            raise ProtocolError("HELLO truncado")
+        role = body[0]
+        if role == ROLE_BROKER:
+            node_id = _str8_at(body, 5)
+            return Hello(role, _u16_at(body, 1), node_id, _u16_at(body, 3))
+        return Hello(role, _u16_at(body, 1), _str8_at(body, 3))
     if msg_type == T_HELLO_ACK:
         _expect_len(body, 5)
         return HelloAck(status=body[0], data_port=_u16_at(body, 1), session=_u16_at(body, 3))

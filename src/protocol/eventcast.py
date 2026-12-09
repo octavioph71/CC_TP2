@@ -11,7 +11,7 @@ Primeiro byte, comum aos datagramas:
 
     PUBLISH (pub -> broker), 11 B + conteúdo:
         1.º byte · SESSION u16 · SEQ u16 · MSG_ID u32 · TOPIC_ID u16 · PAYLOAD
-    DELIVER (broker -> sub), 10 B + tópico + conteúdo:
+    DELIVER (broker -> sub ou broker vizinho), 10 B + tópico + conteúdo:
         1.º byte · SESSION u16 · SEQ u16 · MSG_ID u32 · TOP_LEN u8 · TOPIC · PAYLOAD
     ACK (recetor -> emissor), 7 B:
         1.º byte · SESSION u16 · SEQ u16 · NEXT u16
