@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -22,7 +22,10 @@ from common.reliable import ReliableSender
 from common.seq import SeqTracker
 from protocol import eventcast as ec
 from protocol import subcontrol as sc
-from subscriber.subscriber import receive_delivery
+from subscriber.subscriber import receive_delivery, SubscriptionRequests
+from common.config import BrokerConfig, SubscriberConfig, Subscription, TimedAction, Endpoint
+from common.client import SessionError
+from publisher import publisher
 
 HOST = "127.0.0.1"
 TOPIC = "north/station7/temperature"
@@ -179,6 +182,126 @@ class ProtocolRegressions(unittest.TestCase):
         broker._on_ack(ec.Ack(sub.sid, 0, 1), sub.udp_addr)
         second = ec.decode(broker.udp.sent[-1])
         self.assertEqual((second.topic, second.msg_id, second.qos), (TOPIC, 2, 2))
+
+    def test_unsubscribe_binary_framing(self):
+        request = sc.Unsubscribe("north/*")
+        self.assertEqual(sc.encode(request), b"\x07\x00\x08\x07north/*")
+        self.assertEqual(sc.encode(sc.UnsubAck(0)), b"\x08\x00\x01\x00")
+        raw = sc.encode(request) + sc.encode(sc.UnsubAck(0)) + sc.encode(sc.Bye(1))
+        buffer = bytearray()
+        messages = []
+        for byte in raw:
+            buffer.append(byte)
+            messages.extend(sc.extract_messages(buffer))
+        self.assertEqual(messages, [request, sc.UnsubAck(0), sc.Bye(1)])
+        self.assertFalse(buffer)
+        buffer.extend(raw)
+        self.assertEqual(sc.extract_messages(buffer), messages)
+        for msg_type, body in [(7, b""), (7, b"\x02a"), (7, b"\x01\xff"), (8, b""), (8, b"xx")]:
+            with self.assertRaises(sc.ProtocolError):
+                sc.decode(msg_type, body)
+
+    def test_unsubscribe_overlap_qos_and_retired_session(self):
+        store = SessionStore()
+        sub = store.create(sc.Hello(2, 40002, "s"), HOST, object())
+        sub.sender = Mock()
+        store.subscribe(sub, sc.Subscribe(1, "north/*"))
+        store.subscribe(sub, sc.Subscribe(2, TOPIC))
+        self.assertEqual(store.interested(TOPIC, 2), [(sub, 2)])
+        self.assertEqual(store.unsubscribe(sub, sc.Unsubscribe(TOPIC)), sc.UnsubAck(0))
+        self.assertEqual(store.interested(TOPIC, 2), [(sub, 1)])
+        self.assertEqual(store.unsubscribe(sub, sc.Unsubscribe(TOPIC)), sc.UnsubAck(0))
+        self.assertEqual(store.unsubscribe(sub, sc.Unsubscribe("north/*/temperature")).status, sc.ST_BAD_TOPIC)
+        store.unsubscribe(sub, sc.Unsubscribe("north/*"))
+        self.assertEqual(store.interested(TOPIC, 2), [])
+        store.subscribe(sub, sc.Subscribe(2, "north/*"))
+        self.assertEqual(store.interested(TOPIC, 1), [(sub, 1)])
+        store.remove(sub)
+        self.assertNotEqual(store.subscribe(sub, sc.Subscribe(2, "north/*")).status, 0)
+        self.assertEqual(store.interested(TOPIC, 2), [])
+
+    def test_timed_requests_order_and_matching_ack(self):
+        cfg = SubscriberConfig(Endpoint(HOST, 1), "/tmp/sub.log", 10,
+                               [Subscription("north/*", 1)],
+                               [TimedAction(2, "subscribe", TOPIC, 2),
+                                TimedAction(1, "unsubscribe", "north/*", None),
+                                TimedAction(2, "unsubscribe", TOPIC, None)])
+        scheduler = SubscriptionRequests(cfg, 100)
+        sock = Mock()
+        for now, expected, reply in [(100, sc.Subscribe(1, "north/*"), sc.SubAck(0)),
+                                     (101, sc.Unsubscribe("north/*"), sc.UnsubAck(0)),
+                                     (102, sc.Subscribe(2, TOPIC), sc.SubAck(0)),
+                                     (102, sc.Unsubscribe(TOPIC), sc.UnsubAck(0))]:
+            scheduler.send_due(sock, now)
+            self.assertEqual(sock.sendall.call_args.args[0], sc.encode(expected))
+            calls = sock.sendall.call_count
+            scheduler.send_due(sock, now + 10)
+            self.assertEqual(sock.sendall.call_count, calls)
+            with self.assertRaises(sc.ProtocolError):
+                scheduler.acknowledge(sc.Bye(0))
+            scheduler.acknowledge(reply)
+        self.assertFalse(scheduler.requests)
+
+    def test_atomic_eviction_progress_and_idle(self):
+        broker = Broker(Mock(evict_after=1), "b", threading.Event())
+        broker.udp = MemorySocket()
+        sub = broker.state.create(sc.Hello(2, 40002, "s"), HOST, Mock())
+        sub.sender = ReliableSender(broker.udp, sub.udp_addr)
+        broker.state.subscribe(sub, sc.Subscribe(2, "north/*"))
+        with patch.object(reliable.time, "monotonic", return_value=100):
+            sub.sender.send(lambda seq: bytes([seq]))
+            sub.sender.send(lambda seq: bytes([seq]))
+        with patch.object(reliable.time, "monotonic", return_value=101):
+            broker._on_ack(ec.Ack(sub.sid, 0, 1), sub.udp_addr)
+            self.assertFalse(broker._evict_if_stalled(sub))
+        with patch.object(reliable.time, "monotonic", return_value=101.99):
+            self.assertFalse(broker._evict_if_stalled(sub))
+        with patch.object(reliable.time, "monotonic", return_value=102):
+            self.assertTrue(broker._evict_if_stalled(sub))
+            self.assertFalse(broker._evict_if_stalled(sub))
+        self.assertTrue(sub.sender.closed)
+        self.assertTrue(sub.sender.idle())
+        self.assertEqual(broker.state.interested(TOPIC, 2), [])
+        self.assertEqual(sub.sock.sendall.call_args.args[0], sc.encode(sc.Bye(1)))
+        self.assertFalse(ReliableSender(broker.udp, sub.udp_addr).close_if_stalled(0))
+
+    def test_eventcast_size_and_forwarding_limit(self):
+        broker = Broker(Mock(), "b", threading.Event())
+        broker.udp = MemorySocket()
+        topic = "north/s/temperatúra"
+        pub = broker.state.create(sc.Hello(1, 40001, "p"), HOST, object())
+        sub = broker.state.create(sc.Hello(2, 40002, "s"), HOST, object())
+        sub.sender = ReliableSender(broker.udp, sub.udp_addr)
+        tid = broker.state.register(pub, sc.Register(2, topic)).topic_id
+        broker.state.subscribe(sub, sc.Subscribe(2, "north/*"))
+        max_payload = ec.MAX_DATAGRAM - 10 - len(topic.encode("utf-8"))
+        bad = ec.Publish(pub.sid, 0, 1, tid, 2, b"x" * (max_payload + 1))
+        broker._on_publish(ec.decode(ec.encode(bad)), pub.udp_addr)
+        self.assertEqual(pub.tracker.next, 0)
+        self.assertEqual(broker.udp.sent, [])
+        good = ec.Publish(pub.sid, 0, 1, tid, 2, b"x" * max_payload)
+        broker._on_publish(good, pub.udp_addr)
+        self.assertEqual(len(broker.udp.sent[0]), 1200)
+        self.assertIsInstance(ec.decode(broker.udp.sent[0]), ec.Deliver)
+        self.assertEqual(pub.tracker.next, 1)
+        self.assertIsInstance(ec.decode(broker.udp.sent[1]), ec.Ack)
+        for raw in [ec.encode(good) + b"x" * 100, broker.udp.sent[0] + b"x", b"\x11" + ec.encode(good)[1:]]:
+            with self.assertRaises(ec.DecodeError):
+                ec.decode(raw)
+        sender = ReliableSender(broker.udp, sub.udp_addr)
+        with self.assertRaises(ValueError):
+            sender.send(lambda seq: ec.encode(ec.Deliver(1, seq, 1, topic, 2, b"x" * 1200)))
+        self.assertEqual(sender.next_seq, 0)
+
+    def test_register_deadline_includes_partial_frame(self):
+        client, server = socket.socketpair()
+        with client, server, patch.object(publisher, "REGISTER_TIMEOUT", .15):
+            # Só parte do cabeçalho; nunca chega o corpo.
+            server.sendall(b"\x04\x00")
+            start = time.monotonic()
+            with self.assertRaises(SessionError):
+                publisher.register(client, [Mock(qos=1, topic=TOPIC)])
+            self.assertLess(time.monotonic() - start, .7)
 
     def test_random_loss_reordering_and_wrap(self):
         for seed in range(12):
@@ -417,6 +540,165 @@ class ProcessRegressions(unittest.TestCase):
         self.wait_ok(pub, 5)
         broker.send_signal(signal.SIGTERM)
         self.assertIn("expulso", self.wait_ok(broker, 3))
+
+    def test_start_after_measured_from_hello_ack(self):
+        tcp, udp = self.fake_broker()
+        pub = self.launch("publisher", "pub", f"broker_control={HOST}:{tcp.getsockname()[1]}\n"
+                          f"log={self.root}/pub.log\nstart_after=1.2\ndrain=2\n"
+                          f"publish={TOPIC} qos=2 count=1 rate=1\n")
+        conn, _ = tcp.accept()
+        with conn:
+            conn.settimeout(3)
+            hello = sc.recv_msg(conn)
+            start = time.monotonic()
+            sc.send_msg(conn, sc.HelloAck(0, udp.getsockname()[1], 17))
+            self.assertIsInstance(sc.recv_msg(conn), sc.Register)
+            time.sleep(.8)
+            sc.send_msg(conn, sc.RegisterAck(0, 1))
+            raw, _ = udp.recvfrom(1024)
+            elapsed = time.monotonic() - start
+            self.assertGreaterEqual(elapsed, 1.10)
+            self.assertLess(elapsed, 1.75)  # antiga implementação: ~2 s
+            msg = ec.decode(raw)
+            udp.sendto(ec.encode(ec.Ack(17, msg.seq, 1)), (HOST, hello.udp_port))
+            self.assertIn("tudo confirmado", self.wait_ok(pub, 3))
+
+    def test_dynamic_requests_while_receiving_and_fragmented_ack(self):
+        tcp, udp = self.fake_broker()
+        sub = self.launch("subscriber", "sub", f"broker_control={HOST}:{tcp.getsockname()[1]}\n"
+                          f"log={self.root}/sub.log\nduration=8\n"
+                          "at=1.5 subscribe=north/* qos=2\nat=2.8 unsubscribe=north/*\n"
+                          "at=2.8 subscribe=south/* qos=1\n")
+        conn, _ = tcp.accept()
+        with conn:
+            conn.settimeout(4)
+            hello = sc.recv_msg(conn)
+            time.sleep(1.0)
+            start = time.monotonic()
+            sc.send_msg(conn, sc.HelloAck(0, udp.getsockname()[1], 17))
+            self.assertEqual(sc.recv_msg(conn), sc.Subscribe(2, "north/*"))
+            self.assertLess(time.monotonic() - start, 1.15)  # não conta a partir de HELLO
+            reply = sc.encode(sc.SubAck(0))
+            conn.sendall(reply[:2])
+            addr = (HOST, hello.udp_port)
+            # Uma resposta TCP parcial não pode travar os ACKs EventCast.
+            udp.sendto(ec.encode(ec.Deliver(17, 0, 1, TOPIC, 2, b"x")), addr)
+            udp.settimeout(.8)
+            raw, _ = udp.recvfrom(1024)
+            self.assertEqual(ec.decode(raw), ec.Ack(17, 0, 1))
+            conn.sendall(reply[2:])
+            self.assertEqual(sc.recv_msg(conn), sc.Unsubscribe("north/*"))
+            conn.sendall(sc.encode(sc.UnsubAck(0)))
+            self.assertEqual(sc.recv_msg(conn), sc.Subscribe(1, "south/*"))
+            conn.sendall(sc.encode(sc.SubAck(0)) + sc.encode(sc.Bye(0)))
+            self.assertIn("sessão terminada", self.wait_ok(sub, 3))
+        self.assertEqual(len(self.rows("sub")), 1)
+
+    def test_dynamic_filters_end_to_end(self):
+        # Broker real com sockets, subscritor como processo separado. Observamos
+        # as alterações na tabela antes de publicar, sem adivinhar atrasos de arranque.
+        broker = Broker(BrokerConfig(HOST, 0, 0, 15, 4), "b", threading.Event())
+        broker.start()
+        self.addCleanup(broker.shutdown)
+        self.addCleanup(broker.stop.set)
+        control = broker.tcp.getsockname()[1]
+        # A configuração do broker usa portas fixas; nesta fixture, o SO escolhe
+        # portas livres e atualizamos a porta anunciada antes de ligar clientes.
+        broker.cfg.data_port = broker.udp.getsockname()[1]
+        sub = self.launch("subscriber", "sub", f"broker_control={HOST}:{control}\n"
+                          f"log={self.root}/sub.log\nduration=12\nsubscribe=north/* qos=1\n"
+                          f"subscribe={TOPIC} qos=2\n"
+                          "at=2.5 unsubscribe=north/*\n"
+                          f"at=5 unsubscribe={TOPIC}\n"
+                          "at=7.5 subscribe=north/* qos=2\n")
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        udp.bind((HOST, 0))
+        udp.settimeout(2)
+        conn = socket.create_connection((HOST, control), timeout=3)
+        self.addCleanup(conn.close)
+        sc.send_msg(conn, sc.Hello(1, udp.getsockname()[1], "pub"))
+        hello = sc.recv_msg(conn)
+        self.assertIsInstance(hello, sc.HelloAck)
+        ids = []
+        for topic in (TOPIC, OTHER):
+            sc.send_msg(conn, sc.Register(2, topic))
+            reply = sc.recv_msg(conn)
+            self.assertEqual(reply.status, 0)
+            ids.append(reply.topic_id)
+
+        def wait_interests(expected):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                with broker.state.lock:
+                    actual = tuple(tuple(qos for _, qos in broker.state.interested(t, 2))
+                                   for t in (TOPIC, OTHER))
+                if actual == expected:
+                    return
+                time.sleep(.01)
+            self.fail(f"interesses esperados {expected}, obtidos {actual}")
+
+        expected_deliveries = set()
+        seq = 0
+        for interests in (((2,), (1,)), ((2,), ()), ((), ()), ((2,), (2,))):
+            wait_interests(interests)
+            for i, topic in enumerate((TOPIC, OTHER)):
+                mid = seq + 1
+                msg = ec.Publish(hello.session, seq, mid, ids[i], 2, b"x")
+                udp.sendto(ec.encode(msg), (HOST, hello.data_port))
+                raw, _ = udp.recvfrom(1024)
+                self.assertEqual(ec.decode(raw), ec.Ack(hello.session, seq, mid))
+                if interests[i]:
+                    expected_deliveries.add((topic, str(mid)))
+                seq += 1
+        self.wait_rows("sub", len(expected_deliveries), 3)
+        time.sleep(.25)
+        sub.send_signal(signal.SIGTERM)
+        self.wait_ok(sub, 3)
+        got = [(r[2], r[3]) for r in self.rows("sub")]
+        self.assertEqual(set(got), expected_deliveries)
+        self.assertEqual(len(got), len(expected_deliveries))
+
+    def test_cancel_preserves_accepted_queue_and_sequence(self):
+        broker = Broker(Mock(), "b", threading.Event())
+        broker.udp = MemorySocket()
+        pub = broker.state.create(sc.Hello(1, 40001, "p"), HOST, Mock())
+        sub = broker.state.create(sc.Hello(2, 40002, "s"), HOST, Mock())
+        sub.sender = ReliableSender(broker.udp, sub.udp_addr, window=1)
+        tid = broker.state.register(pub, sc.Register(2, TOPIC)).topic_id
+        broker._handle(sub, sc.Subscribe(2, "north/*"))
+        for seq in range(3):
+            broker._on_publish(ec.Publish(pub.sid, seq, seq+1, tid, 2, b"x"), pub.udp_addr)
+        broker._handle(sub, sc.Unsubscribe("north/*"))
+        broker._on_publish(ec.Publish(pub.sid, 3, 4, tid, 2, b"x"), pub.udp_addr)
+        broker._handle(sub, sc.Subscribe(2, "north/*"))
+        broker._on_publish(ec.Publish(pub.sid, 4, 5, tid, 2, b"x"), pub.udp_addr)
+        for seq in range(4):
+            broker._on_ack(ec.Ack(sub.sid, seq, seq+1), sub.udp_addr)
+        deliveries = [ec.decode(raw) for raw in broker.udp.sent if isinstance(ec.decode(raw), ec.Deliver)]
+        self.assertEqual([(m.seq, m.msg_id) for m in deliveries], [(0, 1), (1, 2), (2, 3), (3, 5)])
+        self.assertTrue(sub.sender.idle())
+
+    def test_short_suspension_recovers_all(self):
+        broker, common = self.start_network(duration=12, evict=2)
+        sub = self.launch("subscriber", "sub", common + f"log={self.root}/sub.log\n"
+                          "duration=9\nsubscribe=north/* qos=2\n")
+        pub = self.launch("publisher", "pub", common + f"log={self.root}/pub.log\n"
+                          "start_after=.7\ndrain=3\n" + f"publish={TOPIC} qos=2 count=60 rate=25\n")
+        self.wait_rows("sub", 4)
+        sub.send_signal(signal.SIGSTOP)
+        try:
+            time.sleep(.65)
+        finally:
+            sub.send_signal(signal.SIGCONT)
+        self.wait_ok(pub, 6)
+        self.wait_rows("sub", 60, 5)
+        sub.send_signal(signal.SIGTERM)
+        self.assertNotIn("expulso", self.wait_ok(sub, 3))
+        self.assertEqual(len(self.rows("sub")), 60)
+        self.assertEqual({r[3] for r in self.rows("sub")}, {r[3] for r in self.rows("pub")})
+        broker.send_signal(signal.SIGTERM)
+        self.assertNotIn("expulso", self.wait_ok(broker, 3))
 
 
 if __name__ == "__main__":

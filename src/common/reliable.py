@@ -39,8 +39,9 @@ class ReliableSender:
             if not self.pending and not self.queue:
                 self.progress = time.monotonic()       
             seq = self.next_seq
+            packet = build(seq)
             self.next_seq = (seq + 1) % MOD
-            self.queue.append((seq, build(seq)))
+            self.queue.append((seq, packet))
             self._fill()
 
     def on_ack(self, seq, nxt):
@@ -93,12 +94,25 @@ class ReliableSender:
                 return 0.0
             return time.monotonic() - self.progress
 
+    def close_if_stalled(self, timeout):
+        """Verifica o prazo e fecha atomicamente face ao processamento de ACKs."""
+        with self.lock:
+            if self.closed or not (self.pending or self.queue):
+                return False
+            if time.monotonic() - self.progress < timeout:
+                return False
+            self._close_locked()
+            return True
+
     def close(self):
         """Descarta o que estava em fila e pendente (subscritor expulso)."""
         with self.lock:
-            self.closed = True
-            self.queue.clear()
-            self.pending.clear()
+            self._close_locked()
+
+    def _close_locked(self):
+        self.closed = True
+        self.queue.clear()
+        self.pending.clear()
 
     def _fill(self):
         """Envia da fila enquanto o SEQ couber na janela. Requer o lock."""
@@ -112,4 +126,4 @@ class ReliableSender:
         try:
             self.sock.sendto(packet, self.addr)
         except OSError:
-            pass                       
+            pass

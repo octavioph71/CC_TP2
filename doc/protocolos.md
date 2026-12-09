@@ -1,10 +1,10 @@
-# Especificação dos protocolos - fases 1, 2 e parte da fase 3
+# Especificação dos protocolos — fases 1–3 e subscrições dinâmicas da fase 4
 
 SubControl (TCP, controlo) e EventCast (UDP, dados). Todos os campos são inteiros sem sinal em
 *network byte order* (big-endian), construídos e lidos byte a byte com `struct`. A fase 1 é a sessão e a
 entrega; a fase 2 acrescenta a fiabilidade sobre o UDP (secção 5). A fase 3 distingue a identidade
-da publicação da sequência de transmissão. A fase 4 ainda não está implementada; os bits e tipos
-reservados estão indicados.
+da publicação da sequência de transmissão. A fase 4 já permite subscrições e cancelamentos
+durante a execução; falta a comunicação entre brokers vizinhos.
 
 ## 1. SubControl — sobre TCP
 O TCP é uma stream de bytes, por isso cada mensagem leva um cabeçalho de 3 bytes e é lida em dois
@@ -24,11 +24,13 @@ passos: `recv_exact(3)` e depois `recv_exact(LENGTH)`.
 | `0x04` | `REGISTER_ACK` | broker → pub | `STATUS u8` · `TOPIC_ID u16` |
 | `0x05` | `SUBSCRIBE` | sub → broker | `QOS u8` · `FILTER str8` |
 | `0x06` | `SUB_ACK` | broker → sub | `STATUS u8` |
+| `0x07` | `UNSUBSCRIBE` | sub → broker | `FILTER str8` |
+| `0x08` | `UNSUB_ACK` | broker → sub | `STATUS u8` |
 | `0x09` | `BYE` | qualquer | `REASON u8` (0 normal · 1 expulso por `evict_after` · 2 erro de protocolo) |
 
 `str8` = comprimento `u8` + bytes UTF-8. `ROLE`: 1 publicador, 2 subscritor.
 `STATUS`: 0 ok  · 2 id em uso · 3 qos inválido · 4 tópico/filtro inválido · 5 tópico já pertence a outro
-publicador (o 1 fica livre). Reservados: `0x07`/`0x08` (UNSUBSCRIBE, fase 4), `0x10–0x1F` (brokers).
+publicador (o 1 fica livre). Reservados: `0x10–0x1F` (brokers).
 
 **Quem fala com o broker.** O `HELLO` traz o `--id` e a porta UDP do cliente. O broker responde com
 um `SESSION` de 2 B único, e é esse número que o cliente põe em cada datagrama UDP: um datagrama
@@ -52,10 +54,56 @@ pode ainda não ter arrancado) e desiste se o `HELLO` não tiver resposta em 5 s
 abre o TCP e não envia `HELLO` em 5 s; tipo desconhecido, corpo com tamanho errado, `UTF-8`
 inválido ou um pedido que o papel não pode fazer → `BYE(2)` e fecha-se a ligação; EOF a meio de
 uma mensagem → sessão terminada; `HELLO` com papel desconhecido, porta 0 ou id vazio → `BYE(2)`;
-id repetido → `HELLO_ACK(2)`. Após as subscrições iniciais, o subscritor usa `select` para
-monitorizar TCP e UDP. Um `BYE` (mesmo fragmentado) ou EOF no TCP termina a sessão; se ambos
-os sockets estiverem prontos, o controlo tem prioridade. Um cabeçalho TCP parcial é acumulado
-sem bloquear o processo indefinidamente.
+id repetido → `HELLO_ACK(2)`. O subscritor usa `select` desde o fim do HELLO para monitorizar TCP
+e UDP, incluindo as subscrições iniciais. Um `BYE` (mesmo fragmentado) ou EOF no TCP termina a
+sessão; se ambos os sockets estiverem prontos, o controlo tem prioridade. O buffer guarda os bytes
+parciais e extrai todas as mensagens completas pela regra TYPE/LENGTH. Uma resposta parcial de
+subscrição não impede o processamento de UDP; um BYE parcial tem prioridade para evitar registar
+datagramas antigos de uma sessão em encerramento.
+
+### 1.1 Subscrições dinâmicas (fase 4, um broker)
+
+- `subscribe` é aplicado primeiro, pela ordem do ficheiro. As ações `at` contam desde a entrada em
+  `main` (antes de ler a configuração e estabelecer a sessão), em relógio monótono; ordenam-se pelo
+  instante e conservam a ordem do ficheiro em caso de empate. Uma ação vencida durante a abertura
+  de sessão é executada logo que possível, depois das subscrições iniciais.
+- `SUBSCRIBE(QOS,FILTER)` acrescenta ou altera o QoS do filtro. `UNSUBSCRIBE(FILTER)` retira apenas
+  esse filtro, sem afetar os restantes; cancelar um filtro válido mas ausente é idempotente (STATUS 0).
+  Um filtro inválido dá STATUS 4. Só subscritores podem enviar estes pedidos.
+- Cada pedido tem uma resposta `SUB_ACK` ou `UNSUB_ACK`. Como não existe identificador de pedido,
+  há no máximo um pedido de controlo pendente por sessão; não se faz pipelining de pedidos TCP.
+  O `select` mantém a receção e os ACK EventCast a funcionar enquanto se aguarda a resposta.
+- O broker altera a tabela sob o lock do estado. A seleção de destinatários de uma publicação
+  usa o mesmo lock: a partir da alteração, publicações novas seguem apenas os filtros atuais.
+  Se ainda houver um filtro sobreposto, a entrega continua, com o QoS recalculado.
+- As entregas já selecionadas antes do cancelamento mantêm a garantia e o SEQ atribuídos. Podem
+  ainda chegar depois do UNSUB_ACK (incluindo primeiro envio de uma entrada em fila ou retransmissão).
+  Remover um SEQ pendente ou em fila criaria um buraco permanente na janela do recetor. Não se
+  reinicia a sequência, a sessão ou o conjunto G2. Não se reentregam publicações antigas quando
+  se volta a subscrever; as publicações aceites entretanto sem interesse não entram na fila.
+- As respostas e BYE são serializados por sessão TCP. Uma sessão retirada não pode voltar a inserir
+  filtros no estado do broker.
+
+Exemplo de cancelamento, em hexadecimal (`north/*` tem 7 bytes UTF-8):
+
+```
+07 00 08 07 6e 6f 72 74 68 2f 2a   UNSUBSCRIBE, 11 B
+08 00 01 00                        UNSUB_ACK(0), 4 B
+```
+
+```
+sub                                      broker
+ |-- SUBSCRIBE(2, "north/*") ----------->| adiciona filtro
+ |<-- SUB_ACK(0) ------------------------|
+ |<-- DELIVER(seq=0,msg=10) --------------| entrega selecionada
+ |-- UNSUBSCRIBE("north/*") ------------>| retira filtro
+ |<-- UNSUB_ACK(0) ----------------------|
+ |<-- DELIVER(seq=0,msg=10) --------------| retransmissão se ACK anterior se perdeu
+ |-- ACK(seq=0,next=1) ----------------->| G2 não volta a registar msg=10
+ |                                       | publicação nova sem outro filtro: não encaminha
+ |-- SUBSCRIBE(2, "north/*") ----------->| volta a aceitar novas publicações
+ |<-- SUB_ACK(0) ------------------------|
+```
 
 ## 2. EventCast — sobre UDP
 
@@ -113,7 +161,14 @@ quando o QoS difere. O tópico continua a pertencer a um único publicador.
 **Validação.** Um datagrama é descartado em silêncio se: estiver vazio ou tiver `TYPE`
 desconhecido; for mais curto do que o cabeçalho do seu tipo; no DELIVER, o `TOP_LEN` passar o fim
 do datagrama; a sessão ou o endereço UDP de origem (IP e porta) não corresponder ao negociado;
-o `TOPIC_ID` não pertencer ao publicador ou o QoS do PUBLISH diferir do registo.
+o `TOPIC_ID` não pertencer ao publicador ou o QoS do PUBLISH diferir do registo; o datagrama
+exceder 1200 B ou tiver bits reservados não nulos. O broker valida também o tamanho que a publicação
+terá depois de convertida para DELIVER, antes de alterar o SeqTracker ou enviar ACK. Para um tópico
+com `L` bytes UTF-8, o conteúdo tem de caber simultaneamente em `11 + payload <= 1200` e
+`10 + L + payload <= 1200`. Isto evita que um PUBLISH válido em tamanho mas impossível de
+encaminhar interrompa a thread UDP. O publicador deste TP gera conteúdos sintéticos pequenos.
+A codificação de um datagrama acontece antes de reservar o próximo SEQ; uma falha de codificação
+não cria um buraco na sequência.
 
 ## 3. Controlo do número de sequência
 
@@ -139,7 +194,7 @@ para trás), que serve para decidir se se confirma um datagrama repetido.
 |---|---|
 | Broker | `SessionStore` (`broker/sessions.py`): `sessions` (SESSION → papel, id, IP, porta UDP, socket TCP) · `topic_owner` (um publicador por tópico) · por publicador: `TOPIC_ID → (tópico, qos)` e o `next` esperado · `SubscriptionTable` (filtro → {sessão → qos}) · por subscritor: um `ReliableSender` (fila, pendentes, `base`, instante do último progresso) |
 | Publicador | `SESSION`, endereço de dados do broker, `TOPIC_ID` de cada fluxo, contador único de `MSG_ID`, um `ReliableSender` para o broker |
-| Subscritor | `SESSION`, `SeqTracker` (`next`, à frente, buracos), conjunto de pares `(tópico, MSG_ID)` já registados em G2 e buffer de controlo TCP |
+| Subscritor | `SESSION`, `SeqTracker` (`next`, à frente, buracos), conjunto de pares `(tópico, MSG_ID)` já registados em G2 e buffer de controlo TCP · fila de ações `at` e pedido de controlo pendente |
 
 **Tabela de subscrições.** Um tópico `r/s/m` só pode ser correspondido por 3 filtros (`r/s/m`,
 `r/s/*`, `r/*`), por isso encontrar os interessados são 3 consultas a um dicionário. Uma sessão
@@ -196,6 +251,9 @@ com um `ACK` próprio.
 | `drain` (configuração, publicador) | p. ex. 10 s | o publicador deixa de retransmitir e termina; termina antes se tudo foi confirmado |
 | Ligação TCP do cliente | repete a cada 200 ms, até 10 s | desiste e termina com erro |
 | `HELLO` sem resposta | 5 s | o cliente desiste; o broker larga a ligação |
+| `REGISTER` sem resposta | 5 s por pedido | o publicador termina com erro, fecha os sockets; o prazo inclui cabeçalho e corpo |
+| `SUBSCRIBE` / `UNSUBSCRIBE` sem resposta | 5 s por pedido | o subscritor termina com erro sem bloquear a receção UDP enquanto espera |
+| `start_after` (configuração) | conforme configuração | começa a publicar após HELLO_ACK e depois de concluídos os REGISTER, sem reiniciar a espera |
 
 **Porque estes valores.** Um RTO de 200 ms é muito maior do que o RTT numa rede sem filas (alguns ms,
 mesmo a quatro saltos), por isso quase nunca retransmite à toa. O teto de 0,4 s existe porque, com um
@@ -215,7 +273,11 @@ fila e passarem `evict_after` segundos sem progresso, o broker:
 2. descarta a fila e os pendentes;
 3. envia `BYE(1)` e fecha a sessão TCP.
 
-Um subscritor sem nada por entregar nunca é expulso. Como cada subscritor tem o seu `ReliableSender`
+A verificação do prazo e o fecho do emissor são atómicos sob o mesmo lock usado em `on_ack`.
+O broker retira a sessão sob o lock do estado antes de enviar BYE. O ACK que progride antes do fecho
+renova o prazo; depois do fecho não é aceite. Não se mantém o lock global durante a escrita TCP.
+A ordem de aquisição, quando necessária, é estado → emissor; o lock de controlo protege só a
+stream de uma sessão. Um subscritor sem nada por entregar nunca é expulso. Como cada subscritor tem o seu `ReliableSender`
 (fila, janela e temporizadores próprios), um que deixou de confirmar só enche a sua própria fila e não
 atrasa os outros.
 
@@ -290,5 +352,8 @@ baixar o teto do RTO (5.2).
 ## 8. Fica para as fases seguintes
 
 A identidade G2 por `(tópico, MSG_ID)` já está implementada e o fan-out foi exercitado localmente.
-Falta consolidar a validação na topologia CORE. Fase 4: `UNSUBSCRIBE`, ações `at` e brokers vizinhos.
-Outras limitações e correções fora dos pontos 1–8 constam de `ALTERACOES.md`.
+Os colegas acrescentaram a topologia e registos históricos T1–T4 em `core/`. Esta revisão acrescenta
+`UNSUBSCRIBE`, ações `at` e as correções 9–12. Os testes novos estão em `test/regression.py` e
+as decisões desta revisão em `CHANGELOG_2026-12-09.md`. Falta repetir a validação da nova versão no
+CORE e implementar sessões e encaminhamento entre brokers vizinhos (`peer`). Os registos históricos
+não são resultados da nova revisão.

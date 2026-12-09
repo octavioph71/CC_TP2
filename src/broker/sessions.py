@@ -19,6 +19,7 @@ class Session:
         self.ip = ip
         self.udp_addr = (ip, hello.udp_port)
         self.sock = sock
+        self.control_lock = threading.Lock()  # serializa respostas e BYE
         self.topics = {}          #topic_id -> (nome, qos)
         self.tracker = SeqTracker()   #publicador: SEQ esperado no troço pub -> broker
         self.sender = None            
@@ -53,12 +54,18 @@ class SessionStore:
         if session is None:
             return
         with self.lock:
-            if self.sessions.pop(session.sid, None) is not session:
-                return
-            self.by_id.pop(session.node_id, None)
-            self.table.remove_session(session.sid)
-            for topic, _ in session.topics.values():
-                self.topic_owner.pop(topic, None)
+            self.remove_locked(session)
+
+    def remove_locked(self, session):
+        """Retira apenas a sessão indicada. Requer lock do chamador."""
+        if self.sessions.get(session.sid) is not session:
+            return False
+        del self.sessions[session.sid]
+        self.by_id.pop(session.node_id, None)
+        self.table.remove_session(session.sid)
+        for topic, _ in session.topics.values():
+            self.topic_owner.pop(topic, None)
+        return True
 
     def register(self, session, msg):
         if msg.qos not in (1, 2):
@@ -66,6 +73,8 @@ class SessionStore:
         if not is_valid_topic(msg.topic):
             return sc.RegisterAck(sc.ST_BAD_TOPIC, 0)
         with self.lock:
+            if self.sessions.get(session.sid) is not session:
+                return sc.RegisterAck(sc.ST_MALFORMED, 0)
             if msg.topic in self.topic_owner and self.topic_owner[msg.topic] != session.sid:
                 return sc.RegisterAck(sc.ST_TOPIC_TAKEN, 0)
             # Um TOPIC_ID identifica o par (tópico, QoS), não só o nome.
@@ -86,8 +95,20 @@ class SessionStore:
         if not is_valid_filter(msg.filter):
             return sc.SubAck(sc.ST_BAD_TOPIC)
         with self.lock:
+            if self.sessions.get(session.sid) is not session:
+                return sc.SubAck(sc.ST_MALFORMED)
             self.table.add(session.sid, msg.filter, msg.qos)
         return sc.SubAck(sc.ST_OK)
+
+    def unsubscribe(self, session, msg):
+        if not is_valid_filter(msg.filter):
+            return sc.UnsubAck(sc.ST_BAD_TOPIC)
+        with self.lock:
+            if self.sessions.get(session.sid) is not session:
+                return sc.UnsubAck(sc.ST_MALFORMED)
+            # Idempotente: cancelar um filtro ausente deixa-o ausente.
+            self.table.remove(session.sid, msg.filter)
+        return sc.UnsubAck(sc.ST_OK)
 
     def publisher(self, msg, addr):
         """Valida sessão, endereço UDP e fluxo. Requer lock do chamador."""

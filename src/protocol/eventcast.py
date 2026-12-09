@@ -92,10 +92,20 @@ def encode(msg: Datagram) -> bytes:
     return data
 
 
+def fits_delivery(topic: str, payload: bytes) -> bool:
+    """Um PUBLISH tem de poder ser convertido em DELIVER sem exceder o limite."""
+    topic_len = len(topic.encode("utf-8"))
+    return topic_len <= 255 and _DELIVER_HDR.size + topic_len + len(payload) <= MAX_DATAGRAM
+
+
 def decode(data: bytes) -> Datagram:
     """Lança DecodeError se estiver vazio, tiver TYPE desconhecido ou o cabeçalho truncado."""
     if not data:
         raise DecodeError("datagrama vazio")
+    if len(data) > MAX_DATAGRAM:
+        raise DecodeError(f"datagrama excede {MAX_DATAGRAM} B")
+    if data[0] & 0x07:
+        raise DecodeError("bits reservados não nulos")
     msg_type = data[0] >> 4
     qos = 2 if data[0] & Q2_BIT else 1
 

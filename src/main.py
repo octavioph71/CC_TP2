@@ -21,6 +21,7 @@ import argparse
 import signal
 import sys
 import threading
+import time
 import traceback
 
 from common.config import ConfigError, load_config
@@ -72,6 +73,7 @@ def load_role(role: str):
 
 
 def main(argv=None) -> int:
+    started_at = time.monotonic()
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
     try:
@@ -85,6 +87,8 @@ def main(argv=None) -> int:
 
     run = load_role(args.role)
     try:
+        if args.role == "subscriber":
+            return run(args.node_id, cfg, stop, started_at=started_at) or 0
         return run(args.node_id, cfg, stop) or 0
     except KeyboardInterrupt:
         return 0

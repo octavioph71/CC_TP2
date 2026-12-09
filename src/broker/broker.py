@@ -48,7 +48,7 @@ class Broker:
         with self.state.lock:
             sessions = list(self.state.sessions.values())
         for session in sessions:
-            self._send_bye(session.sock, sc.BYE_NORMAL)
+            self._send_session_bye(session, sc.BYE_NORMAL)
             try:
                 session.sock.close()
             except OSError:
@@ -81,7 +81,10 @@ class Broker:
             pass
         except (sc.ProtocolError, Violation) as exc:
             self.log(f"violação do protocolo ({exc}): a fechar a sessão")
-            self._send_bye(conn, sc.BYE_ERROR)
+            if session is None:
+                self._send_bye(conn, sc.BYE_ERROR)
+            else:
+                self._send_session_bye(session, sc.BYE_ERROR)
         finally:
             self.state.remove(session)
             if session and session.sender:
@@ -102,19 +105,37 @@ class Broker:
             return None
         if session.role == sc.ROLE_SUBSCRIBER:
             session.sender = ReliableSender(self.udp, session.udp_addr)
-        sc.send_msg(conn, sc.HelloAck(sc.ST_OK, self.cfg.data_port, session.sid))
+        try:
+            sc.send_msg(conn, sc.HelloAck(sc.ST_OK, self.cfg.data_port, session.sid))
+        except OSError:
+            self.state.remove(session)
+            if session.sender:
+                session.sender.close()
+            raise
         conn.settimeout(None)
         self.log(f"sessão {session.sid}: {hello.node_id} ({ip}:{hello.udp_port})")
         return session
 
     def _handle(self, session, msg):
-        if isinstance(msg, sc.Register) and session.role == sc.ROLE_PUBLISHER:
-            reply = self.state.register(session, msg)
-        elif isinstance(msg, sc.Subscribe) and session.role == sc.ROLE_SUBSCRIBER:
-            reply = self.state.subscribe(session, msg)
-        else:
-            raise Violation(f"{type(msg).__name__} não é permitido a este papel")
-        sc.send_msg(session.sock, reply)
+        # Só esta ligação TCP fica serializada; não se mantém o lock global
+        # durante a escrita de respostas de controlo.
+        with session.control_lock:
+            with self.state.lock:
+                if self.state.sessions.get(session.sid) is not session:
+                    return
+            if isinstance(msg, sc.Register) and session.role == sc.ROLE_PUBLISHER:
+                reply = self.state.register(session, msg)
+            elif isinstance(msg, sc.Subscribe) and session.role == sc.ROLE_SUBSCRIBER:
+                reply = self.state.subscribe(session, msg)
+            elif isinstance(msg, sc.Unsubscribe) and session.role == sc.ROLE_SUBSCRIBER:
+                reply = self.state.unsubscribe(session, msg)
+            else:
+                raise Violation(f"{type(msg).__name__} não é permitido a este papel")
+            sc.send_msg(session.sock, reply)
+
+    def _send_session_bye(self, session, reason):
+        with session.control_lock:
+            self._send_bye(session.sock, reason)
 
     @staticmethod
     def _send_bye(sock, reason):
@@ -144,13 +165,19 @@ class Broker:
             pub = self.state.publisher(msg, addr)
             if pub is None:
                 return                                  # quem é este? descarta
+            topic, flow_qos = pub.topics[msg.topic_id]
+            # Valida antes de avançar o SEQ ou confirmar: o tópico por extenso
+            # torna o cabeçalho DELIVER maior que o PUBLISH.
+            if not ec.fits_delivery(topic, msg.payload):
+                return
             expected, holes = pub.tracker.next, pub.tracker.holes
             is_new = pub.tracker.receive(msg.seq)
             hole_opened = pub.tracker.holes > holes
             ack = None
             if pub.tracker.has(msg.seq):                # novo ou repetido: confirma (o ACK anterior pode ter-se perdido)
                 ack = ec.encode(ec.Ack(pub.sid, msg.seq, pub.tracker.next))
-            topic, flow_qos = pub.topics[msg.topic_id]
+            # A seleção sob o lock define o instante de aceitação da publicação.
+            # Uma alteração posterior não cancela entregas já selecionadas.
             targets = self.state.interested(topic, flow_qos) if is_new else []
 
         if is_new:
@@ -174,7 +201,7 @@ class Broker:
     def _on_ack(self, msg, addr):
         with self.state.lock:
             sub = self.state.subscriber(msg, addr)
-        if sub is not None:
+        if sub is not None and sub.sender is not None:
             sub.sender.on_ack(msg.seq, msg.next)
 
     def _timer_loop(self):
@@ -183,19 +210,25 @@ class Broker:
             with self.state.lock:
                 subs = [s for s in self.state.sessions.values() if s.sender is not None]
             for sub in subs:
-                sub.sender.tick()
-                if sub.sender.stalled_for() >= self.cfg.evict_after:
-                    self._evict(sub)
+                if not self._evict_if_stalled(sub):
+                    sub.sender.tick()
 
-    def _evict(self, sub):
+    def _evict_if_stalled(self, sub):
+        # Ordem dos locks: estado -> emissor. O teste de progresso e o fecho
+        # usam o mesmo lock dos ACKs; um emissor fechado já não aceita ACKs.
+        with self.state.lock:
+            if self.state.sessions.get(sub.sid) is not sub:
+                return False
+            if not sub.sender.close_if_stalled(self.cfg.evict_after):
+                return False
+            self.state.remove_locked(sub)
         self.log(f"{sub.node_id}: {self.cfg.evict_after:g} s sem confirmar nada: expulso")
-        self.state.remove(sub)                         
-        sub.sender.close()                              # descarta a fila
-        self._send_bye(sub.sock, sc.BYE_EVICTED)
+        self._send_session_bye(sub, sc.BYE_EVICTED)
         try:
-            sub.sock.shutdown(socket.SHUT_RDWR)        
+            sub.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        return True
 
 
 def run(node_id, cfg, stop):

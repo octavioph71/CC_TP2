@@ -4,6 +4,7 @@ import select
 import socket
 import sys
 import time
+from collections import deque
 
 from common.client import SessionError, open_session
 from common.log import EventLog
@@ -12,41 +13,65 @@ from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
 POLL_INTERVAL = 0.2
+CONTROL_TIMEOUT = 5.0
 
 
-def subscribe(sock, subs):
-    """Um SUBSCRIBE por filtro, espera pela resposta de cada um."""
-    sock.settimeout(5.0)
-    try:
-        for sub in subs:
-            sc.send_msg(sock, sc.Subscribe(sub.qos, sub.filter))
-            ack = sc.recv_msg(sock)
-            if not isinstance(ack, sc.SubAck) or ack.status != sc.ST_OK:
-                raise SessionError(f"SUBSCRIBE de {sub.filter} recusado: {ack}")
-    except (OSError, sc.ConnectionClosed, sc.ProtocolError) as e:
-        raise SessionError(f"sem resposta ao SUBSCRIBE: {e}") from None
-    sock.settimeout(None)
+class SubscriptionRequests:
+    """Agenda pedidos e associa cada resposta ao único pedido em curso.
+
+    Os ACKs SubControl não têm identificador de pedido. Não fazemos pipelining
+    de pedidos de controlo; o socket UDP continua a ser tratado pelo select.
+    """
+
+    def __init__(self, cfg, started_at):
+        initial = [(started_at, sc.Subscribe(sub.qos, sub.filter)) for sub in cfg.subscribe]
+        timed = [(started_at + action.at,
+                  sc.Subscribe(action.qos, action.filter) if action.action == "subscribe"
+                  else sc.Unsubscribe(action.filter))
+                 for action in cfg.at]
+        # Ordem estável: subscrições iniciais primeiro; empates na ordem do ficheiro.
+        self.requests = deque(initial + sorted(timed, key=lambda item: item[0]))
+        self.pending = None
+        self.deadline = None
+
+    def send_due(self, sock, now):
+        if self.pending is not None or not self.requests or self.requests[0][0] > now:
+            return
+        _, request = self.requests.popleft()
+        sc.send_msg(sock, request)
+        self.pending = request
+        self.deadline = time.monotonic() + CONTROL_TIMEOUT
+
+    def acknowledge(self, msg):
+        request = self.pending
+        if request is None:
+            raise sc.ProtocolError("resposta sem pedido de subscrição")
+        expected = sc.SubAck if isinstance(request, sc.Subscribe) else sc.UnsubAck
+        if not isinstance(msg, expected):
+            raise sc.ProtocolError("resposta não corresponde ao pedido de subscrição")
+        if msg.status != sc.ST_OK:
+            raise SessionError(f"{type(request).__name__} de {request.filter} recusado: {msg.status}")
+        self.pending = None
+        self.deadline = None
+
+    def next_wakeup(self, now):
+        if self.pending is not None:
+            return max(0.0, self.deadline - now)
+        if self.requests:
+            return max(0.0, self.requests[0][0] - now)
+        return POLL_INTERVAL
 
 
 def read_control(sock, buffer):
-    """Lê o TCP sem esperar pelo resto de uma mensagem parcial.
-
-    Depois das subscrições iniciais, a única mensagem prevista é BYE.
-    Devolve None enquanto a sessão estiver aberta ou um motivo de fecho.
-    """
+    """Lê apenas bytes disponíveis e interpreta as mensagens completas."""
     chunk = sock.recv(4096)
     if not chunk:
-        return "ligação TCP fechada"
+        raise sc.ConnectionClosed("ligação TCP fechada")
     buffer.extend(chunk)
-    if len(buffer) < sc.HEADER_SIZE:
-        return None
-    msg_type = buffer[0]
-    length = int.from_bytes(buffer[1:sc.HEADER_SIZE], "big")
-    if msg_type != sc.T_BYE or length != 1:
-        raise sc.ProtocolError("mensagem inesperada após SUB_ACK")
-    if len(buffer) < sc.HEADER_SIZE + length:
-        return None
-    msg = sc.decode(msg_type, bytes(buffer[sc.HEADER_SIZE:sc.HEADER_SIZE + length]))
+    return sc.extract_messages(buffer)
+
+
+def bye_reason(msg):
     reasons = {sc.BYE_NORMAL: "sessão terminada pelo broker",
                sc.BYE_EVICTED: "expulso pelo broker",
                sc.BYE_ERROR: "erro de protocolo"}
@@ -72,8 +97,10 @@ def receive_delivery(msg, tracker, delivered, log):
     return ec.Ack(msg.session, msg.seq, tracker.next), recorded
 
 
-def run(node_id, cfg, stop):
-    end = time.monotonic() + cfg.duration
+def run(node_id, cfg, stop, started_at=None):
+    if started_at is None:
+        started_at = time.monotonic()
+    end = started_at + cfg.duration
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
         usock.bind(("0.0.0.0", 0))
         try:
@@ -84,15 +111,12 @@ def run(node_id, cfg, stop):
             return 1
 
         with sock:
-            try:
-                subscribe(sock, cfg.subscribe)
-            except SessionError as exc:
-                print(f"[{node_id}] {exc}", file=sys.stderr)
-                return 1
-            return receive_loop(node_id, cfg, stop, end, sock, usock, ack)
+            sock.settimeout(CONTROL_TIMEOUT)
+            requests = SubscriptionRequests(cfg, started_at)
+            return receive_loop(node_id, cfg, stop, end, sock, usock, ack, requests)
 
 
-def receive_loop(node_id, cfg, stop, end, sock, usock, ack):
+def receive_loop(node_id, cfg, stop, end, sock, usock, ack, requests):
     data_addr = (cfg.broker_control.host, ack.data_port)
     print(f"[{node_id}] sessão {ack.session}; dados em {data_addr[0]}:{data_addr[1]}", flush=True)
     tracker = SeqTracker()
@@ -100,30 +124,39 @@ def receive_loop(node_id, cfg, stop, end, sock, usock, ack):
     control_buffer = bytearray()
     received = 0
     remote_closed = False
+    exit_code = 0
 
     with EventLog(cfg.log, node_id) as log:
         try:
             while not stop.is_set():
-                remaining = end - time.monotonic()
-                if remaining <= 0:
+                now = time.monotonic()
+                if now >= end:
                     break
-                readers = [sock] if control_buffer else [sock, usock]
-                ready, _, _ = select.select(readers, [], [], min(POLL_INTERVAL, remaining))
-                # O controlo tem prioridade: após SIGCONT podem estar prontos
-                # tanto o BYE/EOF como datagramas UDP antigos em fila no SO.
+                if requests.deadline is not None and now >= requests.deadline:
+                    raise SessionError("sem resposta ao pedido de subscrição")
+                # Um BYE parcial tem prioridade sobre datagramas UDP antigos.
+                closing = bool(control_buffer and control_buffer[0] == sc.T_BYE)
+                if not closing:
+                    requests.send_due(sock, now)
+                now = time.monotonic()
+                wait = min(POLL_INTERVAL, max(0.0, end - now))
+                if not closing:
+                    wait = min(wait, requests.next_wakeup(now))
+                readers = [sock] if closing else [sock, usock]
+                ready, _, _ = select.select(readers, [], [], wait)
                 if sock in ready:
-                    try:
-                        reason = read_control(sock, control_buffer)
-                    except (OSError, sc.ProtocolError) as exc:
-                        reason = str(exc)
-                    if reason is not None:
-                        remote_closed = True
-                        print(f"[{node_id}] {reason}", flush=True)
+                    for msg in read_control(sock, control_buffer):
+                        if isinstance(msg, sc.Bye):
+                            remote_closed = True
+                            print(f"[{node_id}] {bye_reason(msg)}", flush=True)
+                            break
+                        requests.acknowledge(msg)
+                    if remote_closed:
                         break
-                if usock not in ready or control_buffer:
+                if control_buffer and control_buffer[0] == sc.T_BYE:
                     continue
-                if stop.is_set() or time.monotonic() >= end:
-                    break
+                if usock not in ready or stop.is_set() or time.monotonic() >= end:
+                    continue
                 try:
                     data, addr = usock.recvfrom(ec.RECV_BUFSIZE)
                     if addr != data_addr:
@@ -146,6 +179,12 @@ def receive_loop(node_id, cfg, stop, end, sock, usock, ack):
                         usock.sendto(ec.encode(reply), data_addr)
                     except OSError:
                         pass  # o emissor voltará a tentar
+        except sc.ConnectionClosed as exc:
+            remote_closed = True
+            print(f"[{node_id}] {exc}", flush=True)
+        except (SessionError, sc.ProtocolError, OSError) as exc:
+            print(f"[{node_id}] {exc}", file=sys.stderr)
+            exit_code = 1
         finally:
             if not remote_closed:
                 try:
@@ -153,4 +192,4 @@ def receive_loop(node_id, cfg, stop, end, sock, usock, ack):
                 except OSError:
                     pass
     print(f"[{node_id}] fim ({received} entregas)", flush=True)
-    return 0
+    return exit_code

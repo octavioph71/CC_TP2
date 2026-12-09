@@ -10,18 +10,23 @@ lê-se o cabeçalho (3 B) e depois exatamente LENGTH bytes (recv_exact).
     REGISTER_ACK  broker -> pub       STATUS 1 B · TOPIC_ID 2 B
     SUBSCRIBE     sub -> broker       QOS 1 B · FILTER str8
     SUB_ACK       broker -> sub       STATUS 1 B
+    UNSUBSCRIBE   sub -> broker       FILTER str8
+    UNSUB_ACK     broker -> sub       STATUS 1 B
     BYE           qualquer sentido    REASON 1 B  (0 normal · 1 expulso por evict_after · 2 erro de protocolo)
 
 str8 = 1 byte com o comprimento + o texto em UTF-8. Os números de 2 B são big-endian.
-Os tipos 0x07 e 0x08 ficam para o UNSUBSCRIBE (fase 4).
+Os tipos 0x07 e 0x08 identificam UNSUBSCRIBE e UNSUB_ACK.
 """
 
+import socket
+import time
 from dataclasses import dataclass
 from typing import Union
 
 HEADER_SIZE = 3
 
-T_HELLO, T_HELLO_ACK, T_REGISTER, T_REGISTER_ACK, T_SUBSCRIBE, T_SUB_ACK, T_BYE = 1, 2, 3, 4, 5, 6, 9
+T_HELLO, T_HELLO_ACK, T_REGISTER, T_REGISTER_ACK = 1, 2, 3, 4
+T_SUBSCRIBE, T_SUB_ACK, T_UNSUBSCRIBE, T_UNSUB_ACK, T_BYE = 5, 6, 7, 8, 9
 
 ROLE_PUBLISHER, ROLE_SUBSCRIBER = 1, 2
 
@@ -76,11 +81,21 @@ class SubAck:
 
 
 @dataclass(frozen=True)
+class Unsubscribe:
+    filter: str
+
+
+@dataclass(frozen=True)
+class UnsubAck:
+    status: int
+
+
+@dataclass(frozen=True)
 class Bye:
     reason: int
 
 
-Message = Union[Hello, HelloAck, Register, RegisterAck, Subscribe, SubAck, Bye]
+Message = Union[Hello, HelloAck, Register, RegisterAck, Subscribe, SubAck, Unsubscribe, UnsubAck, Bye]
 
 def _u16(n):
     """Número -> 2 bytes (big-endian)."""
@@ -134,6 +149,12 @@ def encode(msg):
     elif isinstance(msg, SubAck):
         msg_type = T_SUB_ACK
         body = bytes([msg.status])
+    elif isinstance(msg, Unsubscribe):
+        msg_type = T_UNSUBSCRIBE
+        body = _str8(msg.filter)
+    elif isinstance(msg, UnsubAck):
+        msg_type = T_UNSUB_ACK
+        body = bytes([msg.status])
     elif isinstance(msg, Bye):
         msg_type = T_BYE
         body = bytes([msg.reason])
@@ -161,16 +182,26 @@ def decode(msg_type, body):
     if msg_type == T_SUB_ACK:
         _expect_len(body, 1)
         return SubAck(status=body[0])
+    if msg_type == T_UNSUBSCRIBE:
+        return Unsubscribe(_str8_at(body, 0))
+    if msg_type == T_UNSUB_ACK:
+        _expect_len(body, 1)
+        return UnsubAck(body[0])
     if msg_type == T_BYE:
         _expect_len(body, 1)
         return Bye(reason=body[0])
     raise ProtocolError(f"tipo de mensagem desconhecido: 0x{msg_type:02x}")
 
 
-def recv_exact(sock, n):
+def recv_exact(sock, n, deadline=None):
     """Lê exatamente n bytes: um recv() pode devolver menos, ou parte da mensagem seguinte."""
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("prazo da mensagem excedido")
+            sock.settimeout(remaining)
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise ConnectionClosed(f"EOF ({len(buf)}/{n} B)" if buf else "ligação fechada")
@@ -182,8 +213,22 @@ def send_msg(sock, msg):
     sock.sendall(encode(msg))
 
 
-def recv_msg(sock):
-    header = recv_exact(sock, HEADER_SIZE)
+def recv_msg(sock, deadline=None):
+    """Lê uma mensagem completa; o prazo opcional abrange cabeçalho e corpo."""
+    header = recv_exact(sock, HEADER_SIZE, deadline)
     length = _u16_at(header, 1)
-    body = recv_exact(sock, length) if length else b""
+    body = recv_exact(sock, length, deadline) if length else b""
     return decode(header[0], body)
+
+
+def extract_messages(buffer):
+    """Extrai todas as mensagens completas e conserva o fragmento final."""
+    messages = []
+    while len(buffer) >= HEADER_SIZE:
+        length = _u16_at(buffer, 1)
+        end = HEADER_SIZE + length
+        if len(buffer) < end:
+            break
+        messages.append(decode(buffer[0], bytes(buffer[HEADER_SIZE:end])))
+        del buffer[:end]
+    return messages

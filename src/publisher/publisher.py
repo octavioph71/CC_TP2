@@ -17,6 +17,7 @@ from protocol import eventcast as ec
 from protocol import subcontrol as sc
 
 TICK = 0.05
+REGISTER_TIMEOUT = 5.0
 
 
 def register(sock, flows):
@@ -24,13 +25,16 @@ def register(sock, flows):
     ids = []
     for f in flows:
         try:
+            deadline = time.monotonic() + REGISTER_TIMEOUT
+            sock.settimeout(REGISTER_TIMEOUT)
             sc.send_msg(sock, sc.Register(f.qos, f.topic))
-            ack = sc.recv_msg(sock)
+            ack = sc.recv_msg(sock, deadline=deadline)
         except (OSError, sc.ConnectionClosed, sc.ProtocolError) as e:
             raise SessionError(f"sem resposta ao REGISTER de {f.topic}: {e}") from None
         if not isinstance(ack, sc.RegisterAck) or ack.status != sc.ST_OK:
             raise SessionError(f"REGISTER de {f.topic} recusado: {ack}")
         ids.append(ack.topic_id)
+    sock.settimeout(None)
     return ids
 
 
@@ -53,12 +57,17 @@ def ack_loop(usock, sender, session, data_addr, done):
 def run(node_id, cfg, stop):
     usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     usock.bind(("0.0.0.0", 0))
+    sock = None
     try:
         sock, ack = open_session(cfg.broker_control, sc.ROLE_PUBLISHER, node_id,
                                  usock.getsockname()[1], stop)
+        session_started = time.monotonic()
         topic_ids = register(sock, cfg.publish)
     except SessionError as e:
         print(f"[{node_id}] {e}", file=sys.stderr)
+        if sock is not None:
+            sock.close()
+        usock.close()
         return 1
 
     broker_ip = cfg.broker_control.host
@@ -71,7 +80,9 @@ def run(node_id, cfg, stop):
     helper.start()
 
     # Todas as publicações, ordenadas pelo instante devido 
-    start = time.monotonic() + cfg.start_after
+    # Se o registo ultrapassar o instante previsto, começa assim que possível,
+    # sem uma rajada artificial de publicações que já estariam atrasadas.
+    start = max(session_started + cfg.start_after, time.monotonic())
     events = sorted((start + n / f.rate, i)
                     for i, f in enumerate(cfg.publish) for n in range(f.count))
 
