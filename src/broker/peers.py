@@ -43,6 +43,7 @@ class PeerLink:
         self.remote_complete = False       # ramo ainda desconhecido até ao anúncio de estado
         self.advertised_filters = set()    # último conjunto anunciado neste sentido
         self.advertised_complete = None
+        # Fila FIFO de controlo: atualizações precedem as barreiras que as confirmam.
         self.outbox = queue.Queue()
         self.send_lock = threading.Lock()
         self.closed = threading.Event()
@@ -74,6 +75,7 @@ class PeerManager:
         self.links = {}               # endpoint de controlo -> PeerLink
         self.by_wire = {}             # (endereço UDP remoto, SESSION) -> PeerLink
         self.next_sid = 1             # atribuído pelo aceitante
+        # Só durante o arranque guardamos publicações para vizinhos ainda não ligados.
         self.startup = {p: deque() for p in self.neighbors}
         self.startup_until = time.monotonic() + STARTUP_GRACE
         self.closed = False
@@ -82,6 +84,7 @@ class PeerManager:
         self.pending_syncs = {}           # (PeerLink, token) -> RouteSync
 
     def start(self):
+        # Ambos conhecem o vizinho; só o menor endpoint inicia TCP para evitar duplicação.
         for endpoint in sorted(self.neighbors, key=endpoint_order):
             if endpoint_order(self.local) < endpoint_order(endpoint):
                 threading.Thread(target=self._connect_loop, args=(endpoint,), daemon=True).start()
@@ -204,6 +207,8 @@ class PeerManager:
         Split horizon: não anuncia ao vizinho um interesse aprendido só por ele.
         A disponibilidade inicial de cada ramo é propagada da mesma forma.
         """
+        # Para cada vizinho calculamos uma visão diferente: excluímos o ramo desse vizinho.
+        # A união preserva interesses partilhados mesmo quando um subscritor sai.
         for endpoint, link in self.links.items():
             filters = set(self.local_filters)
             complete = True
@@ -218,6 +223,7 @@ class PeerManager:
             # anuncia todos os filtros antes de declarar o ramo completo.
             if not complete and link.advertised_complete is not False:
                 link.outbox.put(sc.InterestState(False))
+            # Diferenças de conjuntos: retirar apenas o que deixou de existir e anunciar o novo.
             for flt in sorted(link.advertised_filters - filters):
                 link.outbox.put(sc.InterestUpdate(False, flt))
             for flt in sorted(filters - link.advertised_filters):
@@ -265,6 +271,8 @@ class PeerManager:
         return sync.success
 
     def _start_sync_locked(self, origin):
+        # Uma barreira agrega confirmações de todos os ramos, exceto o de origem.
+        # Cada ramo usa um token próprio; o leitor TCP nunca espera pelo resultado.
         sync = RouteSync(origin)
         self.syncs.add(sync)
         for link in self.links.values():
@@ -274,10 +282,12 @@ class PeerManager:
             while (link, token) in self.pending_syncs:
                 token = token % 0xffffffff + 1
             link.next_token = token % 0xffffffff + 1
+            # A identidade da barreira é local à ligação e ao token, não ao tópico.
             key = (link, token)
             sync.pending.add(key)
             self.pending_syncs[key] = sync
             link.outbox.put(sc.RouteBarrier(token))
+        # Numa folha não existem outros vizinhos a confirmar: termina imediatamente.
         if not sync.pending:
             self._finish_sync_locked(sync, True)
         return sync
@@ -296,6 +306,8 @@ class PeerManager:
         for key in sync.pending:
             self.pending_syncs.pop(key, None)
         sync.pending.clear()
+        # Devolvemos o token original depois de todos os ramos ligados confirmarem.
+        # Numa barreira local, done acorda a thread que enviará SUB_ACK/UNSUB_ACK.
         if success and sync.origin is not None:
             link, token = sync.origin
             if self.links.get(link.endpoint) is link:
@@ -358,11 +370,15 @@ class PeerManager:
         with self.lock:
             if not self._active():
                 return
+            # Forwarding: consulta por próximo salto, não por subscritor remoto.
+            # Split Horizon impede devolver os dados ao vizinho de origem.
             for endpoint in self.neighbors:
                 if endpoint == exclude:
                     continue
                 link = self.links.get(endpoint)
                 if link is not None:
+                    # Ramo incompleto: enviamos conservadoramente para evitar perdas.
+                    # Ramo completo: basta a interseção dos três filtros possíveis.
                     if not link.remote_complete or candidates & link.remote_filters:
                         link.enqueue(publication)
                 elif endpoint in self.startup and time.monotonic() < self.startup_until:
@@ -375,9 +391,11 @@ class PeerManager:
         if not is_valid_topic(msg.topic):
             return None
         with self.lock:
+            # SESSION por si só não identifica um vizinho: pode coincidir noutra ligação.
             link = self.by_wire.get((addr, msg.session))
             if link is None:
                 return None
+            # Repetir um ACK é necessário; repetir o fan-out por uma retransmissão não é.
             is_new = link.tracker.receive(msg.seq)
             if not link.tracker.has(msg.seq):
                 return None

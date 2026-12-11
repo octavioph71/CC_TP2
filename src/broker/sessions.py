@@ -28,6 +28,7 @@ class Session:
 class SessionStore:
     def __init__(self):
         self.lock = threading.Lock()
+        # Índices separados: sessão para UDP, ID textual para unicidade e dono do tópico.
         self.sessions = {}      
         self.by_id = {}         
         self.topic_owner = {}  
@@ -67,6 +68,7 @@ class SessionStore:
             return False
         del self.sessions[session.sid]
         self.by_id.pop(session.node_id, None)
+        # Remover todos os filtros, inclusive quando a ligação TCP termina por EOF.
         self.table.remove_session(session.sid)
         if session.role == sc.ROLE_SUBSCRIBER:
             self._notify_filters_locked()
@@ -137,6 +139,7 @@ class SessionStore:
     def interested(self, topic, flow_qos):
         """[(sessão, qos da entrega)], UMA por subscritor. Requer lock adquirido pelo chamador."""
         result = []
+        # match já escolheu o maior QoS por sessão; o publicador limita a garantia final.
         for sid, sub_qos in self.table.match(topic).items():
             sub = self.sessions.get(sid)
             if sub is not None and sub.sender is not None:

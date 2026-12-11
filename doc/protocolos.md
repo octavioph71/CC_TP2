@@ -268,18 +268,17 @@ Os valores fixos são parâmetros internos da implementação; os valores do con
 | Espera inicial por peer | 10 s desde criação de PeerManager | elimina filas iniciais de vizinhos ainda desligados; após reconexão sincroniza interesses, sem replay durável |
 | Poll de `accept` TCP / receção UDP no broker | 200 ms / 100 ms | volta a verificar se o broker deve terminar |
 | Poll do `select` no subscritor | máximo 200 ms | verifica prazo, ações `at` e estado de terminação; encurta espera conforme a próxima ação |
-| `start_after` (configuração) | conforme configuração | começa a publicar no máximo entre HELLO_ACK + start_after e o fim dos REGISTER |
+| `start_after` (configuração) | conforme configuração | começa a publicar no mais tardio de HELLO_ACK + start_after e do fim dos REGISTER |
 | `at` (configuração) | conforme configuração | executa a ação a partir do início de main, quando não houver pedido pendente |
 | `duration` (configuração) | conforme configuração | termina broker/subscritor; no broker conta da espera após arranque do serviço, no subscritor desde main |
 | Espera pelo lock TCP para BYE de peer | até 100 ms | se não obtiver o lock, encerra o socket sem enviar BYE |
 | Join da thread ACK do publicador | até 1 s | prossegue com o fecho dos sockets |
 
-**Porque estes valores.** Um RTO de 200 ms é muito maior do que o RTT numa rede sem filas (alguns ms,
-mesmo a quatro saltos), por isso quase nunca retransmite à toa. O teto de 0,4 s existe porque, com um
-teto de 1 s, os testes com 25 % de perda (nos dois sentidos) mostraram **expulsões de um subscritor
-vivo**: uma mensagem à cabeça da janela falhava muitas vezes seguidas, os tempos de espera somavam 5 s
-sem nenhum ACK e o broker expulsava-o. Com 0,4 s um subscritor vivo tem cerca de 12 tentativas dentro
-de 5 s. O RTO base e o teto são fixos, não adaptativos ao RTT. A implementação não estima RTT nem adapta a janela à congestão como o TCP. A adequação dos valores depende da rede; as observações anteriores não constituem prova para qualquer RTT ou percentagem de perda.
+**Justificação.** Um RTO inicial superior ao RTT normal reduz retransmissões prematuras;
+o teto de 400 ms evita que perdas sucessivas prolonguem demasiado a recuperação face a
+`evict_after`. Os valores são fixos, não adaptativos ao RTT. A implementação não estima RTT
+nem adapta a janela à congestão como o TCP. A adequação depende da rede e deve ser avaliada
+nos testes de perdas; não constitui uma garantia para qualquer RTT ou carga.
 
 ### 5.3 Expulsão (`evict_after`)
 
@@ -299,79 +298,15 @@ stream de uma sessão. Um subscritor sem nada por entregar nunca é expulso. Com
 (fila, janela e temporizadores próprios), um que deixou de confirmar só enche a sua própria fila e não
 atrasa os outros.
 
-## 6. Exemplo (dry run)
+## 6. Exemplos de execução
 
-Para os diagramas completos, com os campos e valores de todas as trocas principais (incluindo G1/G2, expulsão e propagação remota), consultar [Diagramas de sequência](diagramas.md). Os exemplos abaixo são excertos ilustrativos, não capturas.
+Consultar [diagramas de sequência](diagramas.md) para os dry runs completos com valores de campos.
 
-### 6.1 Sem perdas
+## 7. Validação
 
-`pub1` publica `north/station7/temperature qos=1`; `sub1` subscreve `north/station7/*`.
-
-```
-pub1                                  broker1                               sub1
-  |                                      |<-- HELLO(2, 40002, "sub1") ---------|
-  |                                      |--- HELLO_ACK(0, 7311, 1) ---------->|
-  |                                      |<-- SUBSCRIBE(1, "north/station7/*") |
-  |                                      |--- SUB_ACK(0) --------------------->|
-  |-- HELLO(1, 40001, "pub1") ---------->|                                     |
-  |<- HELLO_ACK(0, 7311, 2) -------------|                                     |
-  |-- REGISTER(1, "north/station7/temperature") ->|                            |
-  |<- REGISTER_ACK(0, 1) ----------------|                                     |
-  |-- PUBLISH(sess=2, seq=0, msg=1, tid=1) ->| casa com north/station7/*        |
-  |                                      |-- DELIVER(sess=1, seq=0, msg=1) --->|  regista msg 1
-  |<- ACK(sess=2, seq=0, next=1) --------|                                     |
-  |                                      |<- ACK(sess=1, seq=0, next=1) -------|
-  |-- PUBLISH(sess=2, seq=1, msg=2) ---->|                                     |
-  |                                      |-- DELIVER(sess=1, seq=1, msg=2) --->|  regista msg 2
-  |<- ACK(sess=2, seq=1, next=2) --------|                                     |
-  |                                      |<- ACK(sess=1, seq=1, next=2) -------|
-```
-
-Em bytes — `HELLO` de `pub1` (11 B): `01 00 08 | 01 | 9C 41 | 04 70 75 62 31`
-(`TYPE`, `LENGTH=8`, `ROLE=1`, `UDP_PORT=40001`, `"pub1"`).
-`PUBLISH` (15 B): `10 | 00 02 | 00 00 | 00 00 00 01 | 00 01 | 32 33 2E 35`
-(`TYPE=1,Q2=0`, `SESSION=2`, `SEQ=0`, `MSG_ID=1`, `TOPIC_ID=1`, `"23.5"`).
-
-### 6.2 Com uma perda (fase 2)
-
-`PUBLISH` de `seq=1` perde-se; o `seq=2` chega à frente e o broker confirma-o:
-
-```
-pub1                                   broker1                               sub1
-  |-- PUBLISH(seq=0, msg=1) ------------>|
-  |                                      |-- DELIVER(sess=1, seq=0, msg=1) --->|
-  |<- ACK(sess=2, seq=0, next=1) --------|                                     |
-  |                                      |<- ACK(sess=1, seq=0, next=1) -------|
-  |-- PUBLISH(seq=1, msg=2) ---X  (perdido)
-  |-- PUBLISH(seq=2, msg=3) ------------>|  buraco: esperava 1, chegou 2; guarda o 2
-  |                                      |-- DELIVER(sess=1, seq=1, msg=3) --->|
-  |<- ACK(sess=2, seq=2, next=1) --------|                                     |
-  |                                      |<- ACK(sess=1, seq=1, next=2) -------|
-  |   ... passam 0,2 s ...               |
-  |-- PUBLISH(seq=1, msg=2) [retx] ----->|  preenche o buraco: next passa a 3
-  |                                      |-- DELIVER(sess=1, seq=2, msg=2) --->|
-  |<- ACK(sess=2, seq=1, next=3) --------|                                     |
-  |                                      |<- ACK(sess=1, seq=2, next=3) -------|
-```
-
-O `ACK(sess=2, seq=2, next=1)` em bytes (7 B): `30 | 00 02 | 00 02 | 00 01`. Só o `seq=1` é
-retransmitido, e o 2 (já confirmado) não volta a seguir.
-
-
-## 7. Testes e resultados (localhost, perdas simuladas)
-
-Os resultados históricos abaixo foram documentados numa versão anterior com um mecanismo de perda que não acompanha este arquivo. A bateria atual `test/regression.py` usa `test/loss/launch.py` para simular perdas sem alterar o código de produção. Consultar [validação e resultados CORE](validacao_fase4.md) para distinguir evidência histórica, logs presentes e testes pendentes.
-
-| Teste | Condições | O que se observou |
-|---|---|---|
-| Unitários (`test/verifica.py`) | 400 mensagens, 30 % de perda nos dois sentidos, simulação em memória | chegaram as 400; nunca mais de 16 `SEQ` entre o mais antigo e o mais recente em trânsito |
-| A. Sem perdas | 1 publicador (60 publicações), 2 subscritores | `sub1` recebeu as 60 uma só vez (filtros sobrepostos); `sub2` (outro filtro) nenhuma; o publicador terminou com tudo confirmado |
-| B. 25 % de perda | 1 publicador, 1 broker, 1 subscritor; 100 G1 a 20/s e 60 G2 a 10/s | chegaram as 160; 0 repetidas em G2; entre 10 e 20 cópias repetidas em G1 (um ACK perdido) e 50 a 65 retransmissões do publicador, conforme a execução; tudo confirmado dentro do `drain` |
-| C. Subscritor parado | `SIGSTOP` ao `sub2` durante 5 s, `evict_after=2` | expulso 2,1 s depois de parar; o `sub1` recebeu as 100; o `sub2` não recebeu o fim |
-| D. Paragem curta | `SIGSTOP` durante 1,2 s, `evict_after=4` | ninguém expulso; o `sub2` recebeu as 100 |
-
-Os testes B e C foram repetidos 12 vezes em paralelo (24 processos numa só CPU) sem falhas, depois de
-baixar o teto do RTO (5.2).
+Os comandos estão no [README](../README.md). O estado dos testes e a referência aos resultados
+experimentais estão em [validacao_fase4.md](validacao_fase4.md). O relatório final é a referência
+principal para as medições no CORE; as capturas e os logs são as evidências de suporte.
 
 ## 8. Comunicação entre brokers (fase 4)
 
@@ -464,17 +399,6 @@ Exemplo de controlo (hexadecimal, cabeçalho TYPE/LENGTH e corpo):
 13 00 04 00 00 00 01                 ROUTE_ACK(1), 7 B
 ```
 
-Exemplo abreviado após as sessões TCP estarem abertas (ver [figuras 5 e 6](diagramas.md) para todos os campos e ACKs):
-
-```
- broker1                       broker2                       broker3             sub
-   |                              |                             |<- SUBSCRIBE(2,north/*)-|
-   |<- INTEREST_UPDATE(1,north/*)-|<- INTEREST_UPDATE(1,north/*)-|                        |
-   |<- ROUTE_BARRIER(token=8) ----|<- ROUTE_BARRIER(token=3) ---|                        |
-   |-- ROUTE_ACK(token=8) ------->|-- ROUTE_ACK(token=3) ------>|-- SUB_ACK(0) ---------->|
-   |-- DELIVER(topic=north/s/t) ->|-- DELIVER(topic=north/s/t) ->|-- DELIVER ------------->|
-```
-
 Reutiliza-se DELIVER para transporte entre vizinhos. Conservam-se tópico, MSG_ID, payload e
 QoS original do fluxo; só SESSION e SEQ mudam por troço. O QoS final é calculado no broker local
 como mínimo do QoS original e do máximo dos filtros correspondentes. A identidade de ponta a ponta
@@ -482,19 +406,6 @@ continua a ser (tópico, MSG_ID), assumindo tópicos distintos por publicador co
 Uma retransmissão de peer é confirmada novamente mas não desencadeia novo fan-out (SeqTracker).
 G1 admite duplicados no subscritor final, G2 elimina-os como nas fases anteriores. Não é necessário
 introduzir um terceiro protocolo nem alterar os formatos dos clientes.
-
-```
-broker1                     broker2                     broker3
- |-- HELLO(3,7311,7310,b1) -->|                            |
- |<- HELLO_ACK(0,7311,1) -----|                            |
- |                           |-- HELLO(3,7311,7310,b2) -->|
- |                           |<- HELLO_ACK(0,7311,1) -----|
- |-- DELIVER(sess=1,seq=0,msg=17,topic=T,qos=2,payload=x)->|
- |                           |-- DELIVER(sess=1,seq=0,msg=17,topic=T,qos=2,payload=x)->|
- |<- ACK(sess=1,seq=0,next=1)-|                            |
- |                           |                            |--> DELIVER ao subscritor interessado
- |                           |<- ACK(sess=1,seq=0,next=1)-|
-```
 
 As filas são independentes por troço. O ACK confirma aceitação nas filas, não entrega final.
 Para o arranque simultâneo existe uma fila temporária de até 10 s para vizinhos ainda não ligados;
@@ -508,31 +419,10 @@ end-to-end perante falhas de processo; os testes de perda de pacotes usam broker
 
 ### 8.3 Custo e validação
 
-Em regime estável, cada publicação atravessa apenas os troços com interesse remoto. Por cada
-DELIVER enviado, há o ACK EventCast correspondente (e possíveis retransmissões). O custo de
-controlo adicional inclui anúncios, retiradas, estado de completude e barreiras/ACKs por alteração.
-O compromisso é vantajoso quando muitas publicações não interessam a todos os ramos; com poucos
-dados, todos interessados ou subscrições a mudar muito frequentemente, o custo do controlo pode
-superar a poupança. Não se deve confundir o número de mensagens SubControl com o número de
-segmentos TCP numa captura.
+Em regime estável, o encaminhamento seletivo reduz as transmissões de dados sem interesse,
+à custa de anúncios, retiradas e barreiras no plano de controlo. O benefício depende da carga
+publicada e da frequência de alterações dos filtros. O número de mensagens SubControl não
+corresponde necessariamente ao número de segmentos TCP.
 
-O cenário T5 (`core/cfg/t5_brokers`) contém 160 publicações. Em loopback, com os mesmos fluxos e
-filtros e cadência acelerada, observou-se (sem perdas, contando DELIVER entre brokers, não ACKs):
-
-| Sentido | Flooding anterior | Encaminhamento seletivo |
-|---|---:|---:|
-| b1 → b2 | 120 | 90 |
-| b2 → b3 | 120 | 60 |
-| b3 → b2 | 40 | 40 |
-| b2 → b1 | 40 | 40 |
-| Total | 320 | 230 |
-
-Poupança de 90 DELIVER (28,125 %), sem perda de publicações interessadas. A contagem foi feita
-nos emissores de troço, não por captura PCAP. Para validar na topologia CORE, capturar L2 e L3
-separadamente e comparar DELIVER distintos, tentativas totais, ACK, pacotes TCP e bytes de controlo
-com o mínimo necessário (`core/custo.py`). O código de flooding original está na revisão 106e968 do histórico do grupo (se disponível localmente);
-não se acrescentou um modo de execução ao contrato. Os testes CORE T1–T4, T5 e T6 estão concluídos e têm logs guardados. Faltam os testes adicionais e as evidências descritas em [validacao_fase4.md](validacao_fase4.md).
-
-A validação local de encaminhamento está em `test/fase4.py`: seletividade, custo T5, confirmação
-imediata de rotas, sobreposição, retiradas por EOF/expulsão, reconexão, arranque tardio, barreiras
-simultâneas, mensagens binárias e perdas entre brokers. Não substitui as capturas exigidas.
+O relatório, secções 4.5 e 4.6, contém as medições CORE de T5 e T6. Consultar
+[estado da validação](validacao_fase4.md) e [procedimentos CORE](../core/README.md).

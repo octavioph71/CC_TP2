@@ -74,6 +74,7 @@ def run(node_id, cfg, stop):
     data_addr = (broker_ip, ack.data_port)                     
     print(f"[{node_id}] sessão {ack.session}; dados em {data_addr[0]}:{data_addr[1]}", flush=True)
 
+    # A thread auxiliar trata ACKs e retransmissões sem bloquear a produção de leituras.
     sender = ReliableSender(usock, data_addr)
     done = threading.Event()
     helper = threading.Thread(target=ack_loop, args=(usock, sender, ack.session, data_addr, done), daemon=True)
@@ -97,10 +98,12 @@ def run(node_id, cfg, stop):
             msg_id = published + 1
             f = cfg.publish[i]
             payload = f"{rng.uniform(10, 40):.1f}".encode()
+            # O log conta publicações originais; retransmissões usam os bytes já guardados.
             sender.send(lambda seq: ec.encode(ec.Publish(ack.session, seq, msg_id, topic_ids[i], f.qos, payload)))
             log.write(f.topic, msg_id)
             published += 1
 
+        # drain é o limite de espera pelas confirmações, não uma pausa obrigatória.
         deadline = time.monotonic() + cfg.drain            
         while not sender.idle() and time.monotonic() < deadline and not stop.wait(TICK):
             pass

@@ -1,5 +1,5 @@
 """
-EventCast — plano de dados, sobre UDP (doc/protocolos.md, secção 3).
+EventCast — plano de dados, sobre UDP (doc/protocolos.md, secção 2).
 O ACK (fase 2) confirma cada datagrama de dados; quem o usa é common/reliable.py.
 
 Primeiro byte, comum aos datagramas:
@@ -70,6 +70,7 @@ Datagram = Union[Publish, Deliver, Ack]
 def _first_byte(msg_type: int, qos: int) -> int:
     if qos not in (1, 2):
         raise ValueError(f"qos tem de ser 1 ou 2: {qos}")
+    # TYPE ocupa os quatro bits altos; Q2 é o bit 3 e os restantes ficam a zero.
     return (msg_type << 4) | (Q2_BIT if qos == 2 else 0)
 
 
@@ -106,6 +107,7 @@ def decode(data: bytes) -> Datagram:
         raise DecodeError(f"datagrama excede {MAX_DATAGRAM} B")
     if data[0] & 0x07:
         raise DecodeError("bits reservados não nulos")
+    # Deslocamento extrai TYPE; a máscara extrai apenas o bit de garantia.
     msg_type = data[0] >> 4
     qos = 2 if data[0] & Q2_BIT else 1
 
@@ -125,6 +127,7 @@ def decode(data: bytes) -> Datagram:
         if len(data) < _DELIVER_HDR.size:
             raise DecodeError(f"DELIVER truncado: {len(data)} B")
         _, session, seq, msg_id, top_len = _DELIVER_HDR.unpack_from(data)
+        # O comprimento em bytes (não caracteres) separa tópico UTF-8 do payload opaco.
         start = _DELIVER_HDR.size + top_len
         if len(data) < start:
             raise DecodeError("DELIVER truncado: TOP_LEN passa o fim do datagrama")

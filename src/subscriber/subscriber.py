@@ -39,6 +39,7 @@ class SubscriptionRequests:
             return
         _, request = self.requests.popleft()
         sc.send_msg(sock, request)
+        # Sem ID de pedido no SUB_ACK/UNSUB_ACK, só um pedido pode estar em curso.
         self.pending = request
         self.deadline = time.monotonic() + CONTROL_TIMEOUT
 
@@ -84,16 +85,19 @@ def receive_delivery(msg, tracker, delivered, log):
     Devolve (ACK ou None, número de linhas registadas). O conjunto delivered
     contém apenas publicações G2 e dura toda a execução do subscritor.
     """
+    # A janela trata fiabilidade do troço, independentemente da garantia G1/G2.
     tracker.receive(msg.seq)
     if not tracker.has(msg.seq):
         return None, 0
     key = (msg.topic, msg.msg_id)
     recorded = 0
+    # G1 regista cada receção reconhecida; G2 só regista uma vez por identidade.
     if msg.qos == 1 or key not in delivered:
         log.write(msg.topic, msg.msg_id)
         if msg.qos == 2:
             delivered.add(key)
         recorded = 1
+    # Mesmo um duplicado G2 tem ACK: assim o emissor deixa de retransmitir.
     return ec.Ack(msg.session, msg.seq, tracker.next), recorded
 
 
@@ -143,7 +147,9 @@ def receive_loop(node_id, cfg, stop, end, sock, usock, ack, requests):
                 if not closing:
                     wait = min(wait, requests.next_wakeup(now))
                 readers = [sock] if closing else [sock, usock]
+                # Multiplexagem de I/O: aguardar TCP/UDP ou o próximo prazo, sem polling ocupado.
                 ready, _, _ = select.select(readers, [], [], wait)
+                # O controlo tem prioridade para evitar entregas após detetar o fecho.
                 if sock in ready:
                     for msg in read_control(sock, control_buffer):
                         if isinstance(msg, sc.Bye):

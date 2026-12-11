@@ -43,6 +43,7 @@ class Broker:
         self.udp.bind((self.cfg.bind, self.cfg.data_port))
         self.udp.settimeout(0.1)
         self.peers = PeerManager(self.cfg, self.node_id, self.stop, self.tcp, self.udp, self.log)
+        # O plano de controlo local notifica o encaminhamento remoto ao mudar os filtros.
         self.state.on_filters_changed = self.peers.update_local
         for loop in (self._accept_loop, self._data_loop, self._timer_loop):
             threading.Thread(target=loop, daemon=True).start()
@@ -170,6 +171,7 @@ class Broker:
                 break
             except ec.DecodeError:
                 continue
+            # O mesmo socket UDP serve clientes e peers; o tipo e a sessão demultiplexam.
             if isinstance(msg, ec.Publish):
                 self._on_publish(msg, addr)
             elif isinstance(msg, ec.Deliver):
@@ -187,6 +189,7 @@ class Broker:
             # torna o cabeçalho DELIVER maior que o PUBLISH.
             if not ec.fits_delivery(topic, msg.payload):
                 return
+            # O SEQ é do troço pub -> broker; MSG_ID permanece até ao subscritor.
             expected, holes = pub.tracker.next, pub.tracker.holes
             is_new = pub.tracker.receive(msg.seq)
             hole_opened = pub.tracker.holes > holes
@@ -215,6 +218,7 @@ class Broker:
 
     @staticmethod
     def _deliver(sub, qos, msg, topic):
+        # Cada destinatário tem o seu espaço SEQ, mantendo MSG_ID e tópico.
         sub.sender.send(lambda seq: ec.encode(ec.Deliver(sub.sid, seq, msg.msg_id, topic, qos, msg.payload)))
 
     def _on_peer_deliver(self, msg, addr):
@@ -238,6 +242,7 @@ class Broker:
             pass
 
     def _on_ack(self, msg, addr):
+        # Primeiro procurar o ACK numa sessão de peer; caso contrário numa sessão local.
         if self.peers is not None and self.peers.ack(msg, addr):
             return
         with self.state.lock:

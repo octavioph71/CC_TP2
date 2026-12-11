@@ -10,8 +10,8 @@ A topologia `../trabalho.xml` contém quatro routers em anel e cinco LAN. Os pub
 | T2 | `t2_g2_perda` | G1/G2 com perdas | Concluído |
 | T3 | `t3_independencia` | Independência e expulsão | Concluído |
 | T4 | `t4_rajada` | 3 publicadores a 500/s cada | Concluído |
-| T5 | `t5_brokers` | Comparação flooding/seletivo | Logs das duas estratégias |
-| T6 | `t6_dinamico` | Subscrição/cancelamento remoto | Logs guardados |
+| T5 | `t5_brokers` | Comparação flooding/seletivo | Concluído; capturas analisadas no relatório |
+| T6 | `t6_dinamico` | Subscrição/cancelamento remoto | Concluído; capturas analisadas no relatório |
 | T7 | Adaptar cópia de T5 | Perda entre brokers | Pendente |
 | T8 | Adaptar cópia de T3 | Suspensão inferior a `evict_after` | Pendente |
 | T9 | Adaptar cópia de T4 | Rajada com perdas | Pendente |
@@ -63,7 +63,7 @@ python3 core/custo.py /tmp/t5-L2.pcap --a 10.0.3.20 --b 10.0.4.20 --minimo-ab 90
 python3 core/custo.py /tmp/t5-L3.pcap --a 10.0.4.20 --b 10.0.5.20 --minimo-ab 60 --minimo-ba 40
 ```
 
-Para T5 repetir as duas estratégias com a mesma carga, sem perdas na comparação de custo de referência. O flooding de referência é a revisão `106e968`, se disponível no histórico Git; não é uma opção de configuração da versão seletiva. Usar uma cópia/worktree separada para não modificar o trabalho atual. Separar DELIVER distintos, tentativas totais, ACK EventCast, bytes UDP IPv4, pacotes TCP e bytes de payload TCP. Estes últimos podem incluir retransmissões TCP e não são uma contagem de mensagens SubControl. Para comparar bytes totais IP de ambos os planos, medir também os bytes IP dos pacotes TCP na captura; `custo.py` não fornece essa métrica diretamente.
+Para reproduzir T5, usar as duas estratégias com a mesma carga e sem perdas artificiais. A comparação já está documentada no relatório. O flooding de referência é a revisão `106e968`, se disponível no histórico Git; não é uma opção de configuração da versão seletiva. Usar uma cópia/worktree separada para não modificar o trabalho atual. Separar DELIVER distintos, tentativas totais, ACK EventCast, bytes UDP IPv4, pacotes TCP e bytes de payload TCP. Estes últimos podem incluir retransmissões TCP e não são uma contagem de mensagens SubControl. Para comparar bytes totais IP de ambos os planos, medir também os bytes IP dos pacotes TCP na captura; `custo.py` não fornece essa métrica diretamente.
 
 ## Testes adicionais — plano, não resultados
 
@@ -72,4 +72,4 @@ Para T5 repetir as duas estratégias com a mesma carga, sem perdas na comparaç�
 - **T9:** repetir a carga de T4 numa cópia da configuração, inicialmente com 5% de perdas. Comparar identidades, duplicados por QoS, taxa efetiva, latência observada, retransmissões e eventual `drain` esgotado. Não assumir que os 1500/s de entrada são sustentáveis com perdas.
 - **T10:** verificar arranque a partir de outra diretoria, portas alternativas, logs absolutos, `duration`, `drain`, SIGTERM e grupo de processos. A topologia CORE não é necessária para todas estas verificações.
 
-Guardar cada resultado com versão do código, configuração, condições de rede, logs e referência à captura. As capturas originais não acompanham o ZIP analisado; o `.gitignore` exclui PCAP/PCAPNG. Conservá-las separadamente para o relatório e a demonstração.
+Guardar cada resultado com versão do código, configuração, condições de rede, logs e referência à captura. O `.gitignore` exclui PCAP/PCAPNG. Conservar as capturas originais separadamente para o relatório e a demonstração.

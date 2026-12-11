@@ -1,9 +1,9 @@
 """
 Emissor fiável sobre UDP: janela deslizante 
 
-Usado nos dois sítios onde se envia com fiabilidade: publicador -> broker e broker -> cada
-subscritor. Cada SEQ enviado fica "pendente" até chegar o ACK; se não chegar a tempo, retransmite-se
-só esse SEQ (não os que vieram a seguir).
+Usado em cada troço fiável: publicador -> broker, broker -> subscritor e entre brokers.
+Cada SEQ enviado fica pendente até ser confirmado; se o prazo expirar, retransmite-se
+só esse datagrama (não os que vieram a seguir).
 
 A janela conta-se a partir do SEQ mais antigo por confirmar (`base`), e não pelo número de pendentes
 Com window=1 isto é um stop-and-wait.
@@ -23,6 +23,7 @@ class ReliableSender:
     def __init__(self, sock, addr, window=SEND_WINDOW):
         self.sock, self.addr, self.window = sock, addr, window
         self.lock = threading.Lock()
+        # base delimita a janela; next_seq inclui também as mensagens ainda em fila.
         self.next_seq = 0               
         self.base = 0                   
         self.queue = deque()            #(seq, bytes) à espera de lugar na janela
@@ -38,6 +39,7 @@ class ReliableSender:
                 return
             if not self.pending and not self.queue:
                 self.progress = time.monotonic()       
+            # O SEQ é atribuído ao enfileirar e mantém-se em todas as retransmissões.
             seq = self.next_seq
             packet = build(seq)
             self.next_seq = (seq + 1) % MOD
@@ -53,6 +55,8 @@ class ReliableSender:
         with self.lock:
             if self.closed or not self.pending:
                 return
+            # Distâncias modulares: da base 65534 até 0 há duas posições.
+            # A fila pode conter SEQ atribuídos mas ainda não transmitidos.
             limit = self.queue[0][0] if self.queue else self.next_seq
             sent_span = (limit - self.base) % MOD
             seq_offset = (seq - self.base) % MOD
@@ -64,12 +68,16 @@ class ReliableSender:
             if sent_span < next_offset <= MOD // 2:
                 return
             cumulative = next_offset if next_offset <= sent_span else 0
+            # SEQ confirma uma transmissão; NEXT confirma cumulativamente as anteriores.
+            # Só removemos entradas que já foram transmitidas.
             done = [s for s in self.pending
                     if s == seq or (s - self.base) % MOD < cumulative]
             for s in done:
                 del self.pending[s]
             if done:
                 self.progress = time.monotonic()
+            # ACKs fora de ordem libertam pendentes, mas a janela só desliza
+            # quando desaparece a lacuna na extremidade esquerda.
             while self.base != limit and self.base not in self.pending:
                 self.base = (self.base + 1) % MOD
             self._fill()
@@ -77,6 +85,7 @@ class ReliableSender:
     def tick(self, now=None):
         now = time.monotonic() if now is None else now
         with self.lock:
+            # Cada datagrama tem o seu prazo: Selective Repeat, não Go-Back-N.
             for entry in self.pending.values():
                 if now >= entry[1]:
                     entry[2] += 1
@@ -118,6 +127,7 @@ class ReliableSender:
         """Envia da fila enquanto o SEQ couber na janela. Requer o lock."""
         while self.queue and (self.queue[0][0] - self.base) % MOD < self.window:
             seq, packet = self.queue.popleft()
+            # Guardamos os bytes originais: retransmitir não cria outro MSG_ID ou SEQ.
             self.pending[seq] = [packet, time.monotonic() + RTO, 0]
             self._transmit(packet)
 

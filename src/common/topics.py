@@ -52,6 +52,8 @@ class SubscriptionTable:
         if not subs or session not in subs:
             return False
         del subs[session]
+        # O filtro deixa de ser anunciado só quando o último subscritor local o abandona,
+        # salvo se ainda houver interesse remoto nesse filtro.
         if not subs:
             del self._by_filter[flt]
         self._by_session[session].discard(flt)
@@ -72,6 +74,7 @@ class SubscriptionTable:
         mesmo que vários filtros dela correspondam; com qos diferentes vale o mais forte.
         """
         result: Dict[int, int] = {}
+        # Só três chaves possíveis; o dicionário evita percorrer todos os filtros.
         for flt in candidate_filters(topic):
             for session, qos in self._by_filter.get(flt, {}).items():
                 if qos > result.get(session, 0):

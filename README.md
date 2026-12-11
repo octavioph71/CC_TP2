@@ -73,6 +73,24 @@ Os testes de integração lançam os processos automaticamente. `test/loss/launc
 | `config/local/` | Configuração mínima em loopback |
 | `trabalho.xml`, `core/` | Topologia CORE, cenários, análise de capturas e logs |
 
+## Leitura do código
+
+Para acompanhar uma publicação e preparar a defesa, começar pelos seguintes pontos:
+
+| Conceito | Funções a consultar |
+|---|---|
+| Sessão TCP e negociação UDP | `common/client.py:open_session`, `broker/broker.py:_handshake` |
+| Framing e cabeçalhos | `protocol/subcontrol.py:recv_msg`, `extract_messages`; `protocol/eventcast.py:encode`, `decode` |
+| Fiabilidade e janela | `common/reliable.py:send`, `on_ack`, `_fill`, `tick`; `common/seq.py:receive`, `has` |
+| Fan-out e QoS | `broker/broker.py:_on_publish`, `broker/sessions.py:interested`, `common/topics.py:match` |
+| G1/G2 e subscrições dinâmicas | `subscriber/subscriber.py:receive_delivery`, `SubscriptionRequests`, `receive_loop` |
+| Encaminhamento seletivo | `broker/peers.py:_refresh_routes_locked`, `forward`, `receive` |
+| Sincronização de interesses | `broker/peers.py:synchronize`, `_start_sync_locked`, `_finish_sync_locked` |
+| Expulsão | `common/reliable.py:close_if_stalled`, `broker/broker.py:_evict_if_stalled` |
+
+Os caminhos acima são relativos a `src/`. Os comentários explicam as decisões de protocolo;
+a especificação e os diagramas complementam a leitura sem duplicar o relatório.
+
 ## Documentação e validação
 
 - [Especificação dos protocolos e temporizadores](doc/protocolos.md)
@@ -80,4 +98,4 @@ Os testes de integração lançam os processos automaticamente. `test/loss/launc
 - [Guia de execução e captura no CORE](core/README.md)
 - [Estado da validação e resultados disponíveis](doc/validacao_fase4.md)
 
-Os testes CORE T1–T4, T5 (flooding e seletivo) e T6 estão concluídos e têm registos guardados. T7–T9 e as verificações de contrato ainda necessitam de evidência experimental conforme o estado registado no documento de validação. O relatório final é preparado separadamente em Google Docs, no formato LNCS, e deve ser exportado como `relatorio.pdf` na raiz do ZIP de entrega.
+Os testes CORE T1–T6 (incluindo as duas estratégias de T5) estão concluídos e descritos no relatório. T7–T10 estão pendentes de atualização documental. O relatório é a referência principal dos resultados experimentais; é preparado em Google Docs e deve ser exportado como `relatorio.pdf` na raiz do ZIP de entrega, em formato LNCS.

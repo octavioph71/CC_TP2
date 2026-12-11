@@ -205,6 +205,7 @@ def encode(msg):
         body = bytes([msg.reason])
     else:
         raise TypeError(f"não é uma mensagem SubControl: {msg!r}")
+    # LENGTH mede apenas o corpo: o cabeçalho fixo é sempre de três bytes.
     return bytes([msg_type]) + _u16(len(body)) + body
 
 def decode(msg_type, body):
@@ -260,7 +261,7 @@ def decode(msg_type, body):
 
 
 def recv_exact(sock, n, deadline=None):
-    """Lê exatamente n bytes: um recv() pode devolver menos, ou parte da mensagem seguinte."""
+    """Lê exatamente n bytes: um recv() pode devolver menos do que foi pedido."""
     buf = bytearray()
     while len(buf) < n:
         if deadline is not None:
@@ -268,6 +269,7 @@ def recv_exact(sock, n, deadline=None):
             if remaining <= 0:
                 raise socket.timeout("prazo da mensagem excedido")
             sock.settimeout(remaining)
+        # Pedir apenas o que falta evita consumir bytes da próxima mensagem da stream.
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise ConnectionClosed(f"EOF ({len(buf)}/{n} B)" if buf else "ligação fechada")
@@ -293,6 +295,7 @@ def extract_messages(buffer):
     while len(buffer) >= HEADER_SIZE:
         length = _u16_at(buffer, 1)
         end = HEADER_SIZE + length
+        # TCP pode fragmentar ou juntar mensagens; conservar o fragmento para o próximo recv.
         if len(buffer) < end:
             break
         messages.append(decode(buffer[0], bytes(buffer[HEADER_SIZE:end])))
