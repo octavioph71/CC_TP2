@@ -4,7 +4,7 @@ SubControl (TCP, controlo) e EventCast (UDP, dados). Todos os campos são inteir
 *network byte order* (big-endian), construídos e lidos explicitamente: `bytes`, `to_bytes` e `from_bytes` no SubControl; `struct` no EventCast. A fase 1 é a sessão e a
 entrega; a fase 2 acrescenta a fiabilidade sobre o UDP (secção 5). A fase 3 distingue a identidade
 da publicação da sequência de transmissão. A fase 4 já permite subscrições e cancelamentos
-durante a execução e encaminhamento fiável entre brokers vizinhos (secção 8).
+durante a execução e encaminhamento fiável entre brokers vizinhos (secção 7).
 
 ## 1. SubControl — sobre TCP
 O TCP é uma stream de bytes, por isso cada mensagem leva um cabeçalho de 3 bytes e é lida em dois
@@ -81,7 +81,7 @@ datagramas antigos de uma sessão em encerramento.
 - Cada pedido tem uma resposta `SUB_ACK` ou `UNSUB_ACK`. Como não existe identificador de pedido,
   há no máximo um pedido de controlo pendente por sessão; não se faz pipelining de pedidos TCP.
   O `select` mantém a receção e os ACK EventCast a funcionar enquanto se aguarda a resposta.
-  Com vários brokers, o ACK de sucesso aguarda a propagação pelos ramos ligados (secção 8.2).
+  Com vários brokers, o ACK de sucesso aguarda a propagação pelos ramos ligados (secção 7.2).
 - O broker altera a tabela sob o lock do estado. A seleção de destinatários de uma publicação
   usa o mesmo lock: a partir da alteração, publicações novas seguem apenas os filtros atuais.
   Se ainda houver um filtro sobreposto, a entrega continua, com o QoS recalculado.
@@ -277,8 +277,7 @@ Os valores fixos são parâmetros internos da implementação; os valores do con
 **Justificação.** Um RTO inicial superior ao RTT normal reduz retransmissões prematuras;
 o teto de 400 ms evita que perdas sucessivas prolonguem demasiado a recuperação face a
 `evict_after`. Os valores são fixos, não adaptativos ao RTT. A implementação não estima RTT
-nem adapta a janela à congestão como o TCP. A adequação depende da rede e deve ser avaliada
-nos testes de perdas; não constitui uma garantia para qualquer RTT ou carga.
+nem adapta a janela à congestão como o TCP. A adequação dos valores depende da rede; não constitui uma garantia para qualquer RTT ou carga.
 
 ### 5.3 Expulsão (`evict_after`)
 
@@ -302,15 +301,9 @@ atrasa os outros.
 
 Consultar [diagramas de sequência](diagramas.md) para os dry runs completos com valores de campos.
 
-## 7. Validação
+## 7. Comunicação entre brokers (fase 4)
 
-Os comandos estão no [README](../README.md). O estado dos testes e a referência aos resultados
-experimentais estão em [validacao_fase4.md](validacao_fase4.md). O relatório final é a referência
-principal para as medições no CORE; as capturas e os logs são as evidências de suporte.
-
-## 8. Comunicação entre brokers (fase 4)
-
-### 8.1 Sessões e estado
+### 7.1 Sessões e estado
 
 A topologia lógica é uma linha com `peer` recíprocos: b1 — b2 — b3. Não há ligação b1—b3.
 Cada broker conhece só os endpoints de controlo configurados. `PeerManager` em `src/broker/peers.py`
@@ -337,7 +330,7 @@ A primeira mensagem tem 16 B; a segunda, 8 B. A sessão lógica pode transportar
 em ambos os sentidos. A janela de envio de cada sentido continua a 16, a de receção a 32,
 RTO inicial 200 ms com backoff limitado a 400 ms e tick de 50 ms.
 
-### 8.2 Encaminhamento e garantias
+### 7.2 Encaminhamento e garantias
 
 Foi escolhido encaminhamento seletivo por propagação de interesses, a alternativa ao flooding
 indicada na secção 3.5 do enunciado. Cada broker conhece apenas os seus vizinhos configurados,
@@ -417,12 +410,9 @@ Não há armazenamento durável/replay após falha do broker: publicações pend
 se um peer ficar indisponível durante demasiado tempo. Este comportamento não é uma garantia
 end-to-end perante falhas de processo; os testes de perda de pacotes usam brokers ativos.
 
-### 8.3 Custo e validação
+### 7.3 Custo do encaminhamento
 
 Em regime estável, o encaminhamento seletivo reduz as transmissões de dados sem interesse,
 à custa de anúncios, retiradas e barreiras no plano de controlo. O benefício depende da carga
 publicada e da frequência de alterações dos filtros. O número de mensagens SubControl não
 corresponde necessariamente ao número de segmentos TCP.
-
-O relatório, secções 4.5 e 4.6, contém as medições CORE de T5 e T6. Consultar
-[estado da validação](validacao_fase4.md) e [procedimentos CORE](../core/README.md).

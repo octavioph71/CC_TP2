@@ -91,11 +91,10 @@ Para acompanhar uma publicação e preparar a defesa, começar pelos seguintes p
 Os caminhos acima são relativos a `src/`. Os comentários explicam as decisões de protocolo;
 a especificação e os diagramas complementam a leitura sem duplicar o relatório.
 
-## Documentação e validação
+## Documentação
 
 - [Especificação dos protocolos e temporizadores](doc/protocolos.md)
 - [Diagramas de sequência com valores dos campos](doc/diagramas.md)
 - [Guia de execução e captura no CORE](core/README.md)
-- [Estado da validação e resultados disponíveis](doc/validacao_fase4.md)
 
-Os testes CORE T1–T6 (incluindo as duas estratégias de T5) estão concluídos e descritos no relatório. T7–T10 estão pendentes de atualização documental. O relatório é a referência principal dos resultados experimentais; é preparado em Google Docs e deve ser exportado como `relatorio.pdf` na raiz do ZIP de entrega, em formato LNCS.
+O relatório (`relatorio.pdf`, na raiz da entrega) apresenta as condições experimentais, as medições, as capturas e os resultados.

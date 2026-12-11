@@ -1,6 +1,6 @@
 # Diagramas de sequência — dry runs dos protocolos
 
-Exemplos simulados para o relatório, não capturas de tráfego. TCP = SubControl; UDP = EventCast. As setas seguem a ordem causal relevante; threads independentes podem intercalar tráfego de outra forma. Os identificadores e portas efémeras são valores ilustrativos. Os campos são apresentados em decimal, salvo indicação de hexadecimal. Ver [especificação](protocolos.md) para tamanhos, significados e valores de TYPE/LENGTH. Os diagramas Mermaid podem ser visualizados no GitHub e exportados para imagem para inserir no Google Docs.
+Exemplos simulados para o relatório, não capturas de tráfego. TCP = SubControl; UDP = EventCast. As setas seguem a ordem causal relevante; threads independentes podem intercalar tráfego de outra forma. Os identificadores e portas efémeras são valores ilustrativos. Os campos são apresentados em decimal, salvo indicação de hexadecimal. Ver [especificação](protocolos.md) para tamanhos, significados e valores de TYPE/LENGTH. Os diagramas Mermaid podem ser visualizados no GitHub e exportados para imagem para utilizar no relatório.
 
 ## Figura 1 — Abertura, registo e primeira publicação (fases 1–2)
 
@@ -124,7 +124,7 @@ sequenceDiagram
     S2->>B: ACK(2, 2, 3)
 ```
 
-O DELIVER de MSG_ID=2 para S1 e as retransmissões intermédias foram omitidos para legibilidade: ainda podem ser enviados antes da expulsão. Após a expulsão, não se selecionam novas entregas para S1. Se este retomar antes do prazo e os ACKs fizerem progresso, a sessão permanece ativa (cenário T8). BYE: `09 00 01 01`.
+O DELIVER de MSG_ID=2 para S1 e as retransmissões intermédias foram omitidos para legibilidade: ainda podem ser enviados antes da expulsão. Após a expulsão, não se selecionam novas entregas para S1. Se este retomar antes do prazo e os ACKs fizerem progresso, a sessão permanece ativa. BYE: `09 00 01 01`.
 
 ## Figura 5 — Sessões entre brokers e propagação de interesses (fase 4)
 
